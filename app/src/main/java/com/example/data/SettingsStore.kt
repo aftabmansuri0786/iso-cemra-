@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -28,6 +29,8 @@ class SettingsStore(private val context: Context) {
         val HAPTIC = booleanPreferencesKey("haptic")
         val MIRROR_FRONT = booleanPreferencesKey("mirror_front")
         val SAVE_RAW = booleanPreferencesKey("save_raw")
+        val AUTO_ENHANCE = booleanPreferencesKey("auto_enhance")
+        val PORTRAIT_RETOUCH = floatPreferencesKey("portrait_retouch")
         val DARK_MODE = booleanPreferencesKey("dark_mode")
         val LANGUAGE = stringPreferencesKey("language_code")
         val LMC_PRESETS_JSON = stringPreferencesKey("lmc_presets_json")
@@ -53,62 +56,39 @@ class SettingsStore(private val context: Context) {
         }
     }
 
-    val settingsFlow: Flow<CameraSettings> = context.cameraSettingsDataStore.data.map { prefs ->
-        CameraSettings(
-            photoResolution = prefs[Keys.PHOTO_RESOLUTION] ?: "Max (12MP+)",
-            videoResolution = prefs[Keys.VIDEO_RESOLUTION]?.let { name ->
-                VideoResolutionOption.entries.firstOrNull { it.name == name }
-            } ?: VideoResolutionOption.FHD_1080,
-            videoFrameRate = prefs[Keys.VIDEO_FPS]?.let { name ->
-                VideoFrameRateOption.entries.firstOrNull { it.name == name }
-            } ?: VideoFrameRateOption.FPS_30,
-            videoCodec = prefs[Keys.VIDEO_CODEC]?.let { name ->
-                VideoCodecOption.entries.firstOrNull { it.name == name }
-            } ?: VideoCodecOption.HEVC,
-            colorSpace = prefs[Keys.COLOR_SPACE]?.let { name ->
-                ColorSpaceOption.entries.firstOrNull { it.name == name }
-            } ?: ColorSpaceOption.SDR,
-            showGrid = prefs[Keys.SHOW_GRID] ?: true,
-            showLevel = prefs[Keys.SHOW_LEVEL] ?: true,
-            showHistogram = prefs[Keys.SHOW_HISTOGRAM] ?: true,
-            volumeButtonShutter = prefs[Keys.VOLUME_SHUTTER] ?: true,
-            watermarkEnabled = prefs[Keys.WATERMARK] ?: false,
-            hapticFeedback = prefs[Keys.HAPTIC] ?: true,
-            mirrorFrontCamera = prefs[Keys.MIRROR_FRONT] ?: true,
-            saveRawWhenSupported = prefs[Keys.SAVE_RAW] ?: false,
-            darkMode = prefs[Keys.DARK_MODE] ?: true,
-            languageCode = prefs[Keys.LANGUAGE] ?: "en"
-        )
-    }
+    private fun readSettings(prefs: Preferences): CameraSettings = CameraSettings(
+        photoResolution = prefs[Keys.PHOTO_RESOLUTION] ?: "Max (12MP+)",
+        videoResolution = prefs[Keys.VIDEO_RESOLUTION]?.let { name ->
+            VideoResolutionOption.entries.firstOrNull { it.name == name }
+        } ?: VideoResolutionOption.FHD_1080,
+        videoFrameRate = prefs[Keys.VIDEO_FPS]?.let { name ->
+            VideoFrameRateOption.entries.firstOrNull { it.name == name }
+        } ?: VideoFrameRateOption.FPS_30,
+        videoCodec = prefs[Keys.VIDEO_CODEC]?.let { name ->
+            VideoCodecOption.entries.firstOrNull { it.name == name }
+        } ?: VideoCodecOption.HEVC,
+        colorSpace = prefs[Keys.COLOR_SPACE]?.let { name ->
+            ColorSpaceOption.entries.firstOrNull { it.name == name }
+        } ?: ColorSpaceOption.SDR,
+        showGrid = prefs[Keys.SHOW_GRID] ?: true,
+        showLevel = prefs[Keys.SHOW_LEVEL] ?: true,
+        showHistogram = prefs[Keys.SHOW_HISTOGRAM] ?: true,
+        volumeButtonShutter = prefs[Keys.VOLUME_SHUTTER] ?: true,
+        watermarkEnabled = prefs[Keys.WATERMARK] ?: false,
+        hapticFeedback = prefs[Keys.HAPTIC] ?: true,
+        mirrorFrontCamera = prefs[Keys.MIRROR_FRONT] ?: true,
+        saveRawWhenSupported = prefs[Keys.SAVE_RAW] ?: false,
+        autoEnhanceEnabled = prefs[Keys.AUTO_ENHANCE] ?: true,
+        portraitRetouchStrength = prefs[Keys.PORTRAIT_RETOUCH] ?: 0.35f,
+        darkMode = prefs[Keys.DARK_MODE] ?: true,
+        languageCode = prefs[Keys.LANGUAGE] ?: "en"
+    )
+
+    val settingsFlow: Flow<CameraSettings> = context.cameraSettingsDataStore.data.map(::readSettings)
 
     suspend fun update(transform: (CameraSettings) -> CameraSettings) {
         context.cameraSettingsDataStore.edit { prefs ->
-            val current = CameraSettings(
-                photoResolution = prefs[Keys.PHOTO_RESOLUTION] ?: "Max (12MP+)",
-                videoResolution = prefs[Keys.VIDEO_RESOLUTION]?.let { n ->
-                    VideoResolutionOption.entries.firstOrNull { it.name == n }
-                } ?: VideoResolutionOption.FHD_1080,
-                videoFrameRate = prefs[Keys.VIDEO_FPS]?.let { n ->
-                    VideoFrameRateOption.entries.firstOrNull { it.name == n }
-                } ?: VideoFrameRateOption.FPS_30,
-                videoCodec = prefs[Keys.VIDEO_CODEC]?.let { n ->
-                    VideoCodecOption.entries.firstOrNull { it.name == n }
-                } ?: VideoCodecOption.HEVC,
-                colorSpace = prefs[Keys.COLOR_SPACE]?.let { n ->
-                    ColorSpaceOption.entries.firstOrNull { it.name == n }
-                } ?: ColorSpaceOption.SDR,
-                showGrid = prefs[Keys.SHOW_GRID] ?: true,
-                showLevel = prefs[Keys.SHOW_LEVEL] ?: true,
-                showHistogram = prefs[Keys.SHOW_HISTOGRAM] ?: true,
-                volumeButtonShutter = prefs[Keys.VOLUME_SHUTTER] ?: true,
-                watermarkEnabled = prefs[Keys.WATERMARK] ?: false,
-                hapticFeedback = prefs[Keys.HAPTIC] ?: true,
-                mirrorFrontCamera = prefs[Keys.MIRROR_FRONT] ?: true,
-                saveRawWhenSupported = prefs[Keys.SAVE_RAW] ?: false,
-                darkMode = prefs[Keys.DARK_MODE] ?: true,
-                languageCode = prefs[Keys.LANGUAGE] ?: "en"
-            )
-            val next = transform(current)
+            val next = transform(readSettings(prefs))
             prefs[Keys.PHOTO_RESOLUTION] = next.photoResolution
             prefs[Keys.VIDEO_RESOLUTION] = next.videoResolution.name
             prefs[Keys.VIDEO_FPS] = next.videoFrameRate.name
@@ -122,6 +102,8 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.HAPTIC] = next.hapticFeedback
             prefs[Keys.MIRROR_FRONT] = next.mirrorFrontCamera
             prefs[Keys.SAVE_RAW] = next.saveRawWhenSupported
+            prefs[Keys.AUTO_ENHANCE] = next.autoEnhanceEnabled
+            prefs[Keys.PORTRAIT_RETOUCH] = next.portraitRetouchStrength
             prefs[Keys.DARK_MODE] = next.darkMode
             prefs[Keys.LANGUAGE] = next.languageCode
         }

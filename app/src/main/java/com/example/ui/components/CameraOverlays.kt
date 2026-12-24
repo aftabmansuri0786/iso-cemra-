@@ -107,6 +107,8 @@ import com.example.data.HardwareCapabilities
 import com.example.data.HistogramData
 import com.example.data.IsoSteps
 import com.example.data.PhotoStyle
+import com.example.data.PortraitApertureSteps
+import com.example.data.PortraitLightingMode
 import com.example.data.ShutterSpeedStepsNs
 import com.example.data.TimerOption
 import com.example.data.WhiteBalancePreset
@@ -145,6 +147,7 @@ fun TopTelemetryHudBar(
     onToggleQuickControls: () -> Unit,
     onOpenSettings: () -> Unit,
     onCycleFlash: () -> Unit,
+    onToggleAutoEnhance: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -192,6 +195,22 @@ fun TopTelemetryHudBar(
                         contentDescription = null,
                         tint = if (state.showQuickControlsOverlay) LiquidGold else TitaniumWhite,
                         modifier = Modifier.size(19.dp)
+                    )
+                }
+
+                // One-tap Auto Enhance (Clean HD on every shot) toggle button
+                GlassCircleButton(
+                    onClick = onToggleAutoEnhance,
+                    visualSize = 36.dp,
+                    active = state.settings.autoEnhanceEnabled,
+                    contentDescription = "Auto Enhance clean photo",
+                    testTag = "auto_enhance_button"
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = if (state.settings.autoEnhanceEnabled) LiquidGold else TitaniumWhite.copy(alpha = 0.72f),
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
@@ -1340,3 +1359,175 @@ private fun WidgetCircleItem(
         )
     }
 }
+
+/**
+ * Full Portrait Mode Control Deck:
+ * - All 6 Portrait Lighting modes (Natural, Studio, Contour, Stage, Stage Mono, High-Key Mono)
+ * - Smooth snapping Depth / Aperture bokeh slider (f/1.4 .. f/16)
+ * - Skin Retouch / Noise Cleanup pill selector (Off / Soft / Clean)
+ */
+@Composable
+fun PortraitModeDeck(
+    lighting: PortraitLightingMode,
+    apertureFStop: Float,
+    retouchStrength: Float,
+    onSelectLighting: (PortraitLightingMode) -> Unit,
+    onSelectAperture: (Float) -> Unit,
+    onSelectRetouch: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val selectedApertureIdx = PortraitApertureSteps
+        .indexOfFirst { abs(it - apertureFStop) < 0.05f }
+        .coerceAtLeast(0)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp)
+            .liquidGlassSurface(
+                shape = RoundedCornerShape(24.dp),
+                fillColor = Color(0xBD18181B),
+                rimWidth = 0.85.dp
+            )
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Header row: Active Lighting badge + Retouch toggle pills + f-stop readout
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = lighting.displayName.uppercase(Locale.US),
+                style = TelemetryLabelStyle.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp),
+                color = LiquidGold
+            )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                val levels = listOf("RAW" to 0f, "SOFT" to 0.35f, "PRO" to 0.7f)
+                levels.forEach { (lbl, value) ->
+                    val active = abs(retouchStrength - value) < 0.16f
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(if (active) LiquidGold else Color(0x443A3A3C))
+                            .clickable { onSelectRetouch(value) }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = lbl,
+                            style = TelemetryLabelStyle.copy(fontSize = 8.sp, fontWeight = FontWeight.Bold),
+                            color = if (active) OledBlack else TitaniumWhite
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = String.format(Locale.US, "ƒ/%.1f", apertureFStop),
+                style = TelemetryTextStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                color = LiquidGold
+            )
+        }
+
+        // 6 Portrait Lighting Modes horizontal carousel
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PortraitLightingMode.entries.forEach { mode ->
+                val selected = mode == lighting
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 36.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (selected) Color(0x33FFD60A) else Color(0x442C2C30))
+                        .border(
+                            width = if (selected) 1.dp else 0.6.dp,
+                            color = if (selected) LiquidGold else Color(0x2EFFFFFF),
+                            shape = RoundedCornerShape(50)
+                        )
+                        .testTag("portrait_light_${mode.name.lowercase()}")
+                        .clickable { onSelectLighting(mode) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = mode.shortLabel,
+                        style = TelemetryLabelStyle.copy(
+                            fontSize = 9.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                        ),
+                        color = if (selected) LiquidGold else TitaniumWhite
+                    )
+                }
+            }
+        }
+
+        // Draggable Snapping Depth / Aperture f-stop Dial (f/1.4 .. f/16)
+        TickDialSelector(
+            items = PortraitApertureSteps.map { String.format(Locale.US, "ƒ/%.1f", it) },
+            selectedIndex = selectedApertureIdx,
+            onSelectIndex = { idx ->
+                PortraitApertureSteps.getOrNull(idx)?.let(onSelectAperture)
+            }
+        )
+    }
+}
+
+/**
+ * Subtle Portrait subject framing ellipse guide matching pro portrait cameras.
+ */
+@Composable
+fun PortraitFramingGuideOverlay(
+    lighting: PortraitLightingMode,
+    modifier: Modifier = Modifier
+) {
+    val accent = when (lighting) {
+        PortraitLightingMode.STAGE, PortraitLightingMode.STAGE_MONO -> Color.Black.copy(alpha = 0.42f)
+        PortraitLightingMode.HIGH_KEY_MONO -> Color.White.copy(alpha = 0.25f)
+        else -> Color.Transparent
+    }
+    Box(modifier = modifier.fillMaxSize()) {
+        if (accent != Color.Transparent) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color.Transparent, accent),
+                        center = Offset(size.width * 0.5f, size.height * 0.42f),
+                        radius = size.minDimension * 0.72f
+                    )
+                )
+            }
+        }
+        // Subtle corner framing brackets centered around portrait area
+        Canvas(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .size(width = 210.dp, height = 270.dp)
+                .offset(y = (-24).dp)
+        ) {
+            val stroke = 1.4.dp.toPx()
+            val len = 20.dp.toPx()
+            val c = LiquidGold.copy(alpha = 0.52f)
+            // Top-left
+            drawLine(c, Offset(0f, 0f), Offset(len, 0f), stroke)
+            drawLine(c, Offset(0f, 0f), Offset(0f, len), stroke)
+            // Top-right
+            drawLine(c, Offset(size.width, 0f), Offset(size.width - len, 0f), stroke)
+            drawLine(c, Offset(size.width, 0f), Offset(size.width, len), stroke)
+            // Bottom-left
+            drawLine(c, Offset(0f, size.height), Offset(len, size.height), stroke)
+            drawLine(c, Offset(0f, size.height), Offset(0f, size.height - len), stroke)
+            // Bottom-right
+            drawLine(c, Offset(size.width, size.height), Offset(size.width - len, size.height), stroke)
+            drawLine(c, Offset(size.width, size.height), Offset(size.width, size.height - len), stroke)
+        }
+    }
+}
+

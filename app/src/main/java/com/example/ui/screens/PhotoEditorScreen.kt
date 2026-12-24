@@ -25,6 +25,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.RotateRight
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.Brightness6
@@ -104,18 +105,58 @@ fun PhotoEditorScreen(
     lmcPresets: List<LmcXmlPreset>,
     isSaving: Boolean,
     onUpdateAdjustments: ((EditAdjustments) -> EditAdjustments) -> Unit,
-    onSave: () -> Unit,
+    onSave: (applyAutoEnhance: Boolean) -> Unit,
     onCancel: () -> Unit
 ) {
     BackHandler(onBack = onCancel)
 
+    var originalBitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
     var baseBitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
+    var enhancedBitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var activeTab by remember { mutableStateOf(EditorTab.ADJUST) }
     var activeTool by remember { mutableStateOf(AdjustTool.BRIGHTNESS) }
+    var autoEnhancedApplied by remember(uri) { mutableStateOf(false) }
+    var isEnhancing by remember(uri) { mutableStateOf(false) }
 
     LaunchedEffect(uri) {
-        baseBitmap = mediaRepository.decodeOrientedBitmap(uri, maxDimension = 1280)
+        val decoded = mediaRepository.decodeOrientedBitmap(uri, maxDimension = 1280)
+        originalBitmap = decoded
+        baseBitmap = decoded
+        enhancedBitmap = null
+        autoEnhancedApplied = false
+        isEnhancing = false
+    }
+
+    LaunchedEffect(autoEnhancedApplied, originalBitmap) {
+        val src = originalBitmap ?: return@LaunchedEffect
+        if (!autoEnhancedApplied) {
+            baseBitmap = src
+            isEnhancing = false
+            return@LaunchedEffect
+        }
+        val cached = enhancedBitmap
+        if (cached != null && !cached.isRecycled) {
+            baseBitmap = cached
+            isEnhancing = false
+            return@LaunchedEffect
+        }
+        isEnhancing = true
+        try {
+            val cleaned = withContext(Dispatchers.Default) {
+                com.example.camera.ImageEnhancer.process(
+                    source = src,
+                    autoEnhance = true,
+                    isPortrait = false,
+                    portraitLighting = com.example.data.PortraitLightingMode.NATURAL,
+                    apertureFStop = 16f
+                )
+            }
+            enhancedBitmap = cleaned
+            baseBitmap = cleaned
+        } finally {
+            isEnhancing = false
+        }
     }
 
     LaunchedEffect(baseBitmap, adjustments) {
@@ -133,7 +174,7 @@ fun PhotoEditorScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Top Header: Cancel | Title | Reset | Save Copy
+        // Top Header: Cancel | Title | Auto Enhance | Reset | Save Copy
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -155,9 +196,34 @@ fun PhotoEditorScreen(
                 color = TitaniumWhite
             )
 
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 GlassCircleButton(
-                    onClick = { onUpdateAdjustments { EditAdjustments() } },
+                    onClick = {
+                        if (originalBitmap != null && !isEnhancing) {
+                            autoEnhancedApplied = !autoEnhancedApplied
+                        }
+                    },
+                    visualSize = 40.dp,
+                    active = autoEnhancedApplied || isEnhancing,
+                    contentDescription = "Auto Enhance clean photo",
+                    testTag = "editor_auto_enhance_button"
+                ) {
+                    if (isEnhancing) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), color = LiquidGold, strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            Icons.Rounded.AutoAwesome,
+                            null,
+                            tint = if (autoEnhancedApplied) LiquidGold else TitaniumWhite,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+                GlassCircleButton(
+                    onClick = {
+                        autoEnhancedApplied = false
+                        onUpdateAdjustments { EditAdjustments() }
+                    },
                     visualSize = 40.dp,
                     contentDescription = stringResource(R.string.reset)
                 ) {
@@ -170,7 +236,7 @@ fun PhotoEditorScreen(
                         .clip(RoundedCornerShape(50))
                         .background(LiquidGold)
                         .testTag("editor_save_button")
-                        .clickable(enabled = !isSaving, onClick = onSave)
+                        .clickable(enabled = !isSaving && !isEnhancing) { onSave(autoEnhancedApplied) }
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {

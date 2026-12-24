@@ -28,6 +28,8 @@ import com.example.data.LmcXmlPreset
 import com.example.data.MediaItem
 import com.example.data.MediaRepository
 import com.example.data.PhotoStyle
+import com.example.data.PortraitApertureSteps
+import com.example.data.PortraitLightingMode
 import com.example.data.SettingsStore
 import com.example.data.ShutterSpeedStepsNs
 import com.example.data.StorageInfo
@@ -64,6 +66,12 @@ data class CameraUiState(
     val showVideoSpecSheet: Boolean = false,
     val isHdrEnabled: Boolean = true,
     val isProModeActive: Boolean = false,
+    // Portrait Mode Suite (Lighting + Aperture Depth + Skin Cleanup)
+    val portraitLighting: PortraitLightingMode = PortraitLightingMode.NATURAL,
+    val portraitApertureFStop: Float = 2.0f,
+    val isEnhancingPhoto: Boolean = false,
+    val lastFocusNormX: Float = 0.5f,
+    val lastFocusNormY: Float = 0.42f,
     // Manual Pro parameters (null = Auto)
     val manualIso: Int? = null,
     val manualShutterNs: Long? = null,
@@ -286,6 +294,29 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun toggleAutoEnhance() {
+        performHaptic()
+        val next = !_uiState.value.settings.autoEnhanceEnabled
+        updateSettings { it.copy(autoEnhanceEnabled = next) }
+        showBanner(if (next) "✨ Auto Enhance ON" else "Auto Enhance Off")
+    }
+
+    fun selectPortraitLighting(mode: PortraitLightingMode) {
+        performHaptic()
+        _uiState.update { it.copy(portraitLighting = mode) }
+        showBanner("Portrait · ${mode.displayName}")
+    }
+
+    fun setPortraitAperture(fStop: Float) {
+        performHaptic()
+        val clamped = PortraitApertureSteps.minByOrNull { kotlin.math.abs(it - fStop) } ?: 2.0f
+        _uiState.update { it.copy(portraitApertureFStop = clamped) }
+    }
+
+    fun setPortraitRetouchStrength(strength: Float) {
+        updateSettings { it.copy(portraitRetouchStrength = strength.coerceIn(0f, 1f)) }
+    }
+
     fun toggleQuickControlsOverlay() {
         performHaptic()
         _uiState.update {
@@ -325,7 +356,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onTapToFocus(previewView: PreviewView, x: Float, y: Float, lock: Boolean = false) {
         cameraEngine.focusAt(previewView, x, y, lockFocus = lock)
-        _uiState.update { it.copy(focusPoint = FocusPointState(x, y, isLocked = lock)) }
+        val normX = if (previewView.width > 0) (x / previewView.width).coerceIn(0.15f, 0.85f) else 0.5f
+        val normY = if (previewView.height > 0) (y / previewView.height).coerceIn(0.15f, 0.78f) else 0.42f
+        _uiState.update {
+            it.copy(
+                focusPoint = FocusPointState(x, y, isLocked = lock),
+                lastFocusNormX = normX,
+                lastFocusNormY = normY
+            )
+        }
         focusClearJob?.cancel()
         if (!lock) {
             focusClearJob = viewModelScope.launch {
@@ -518,20 +557,43 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             mirrorFront = state.settings.mirrorFrontCamera,
             isFront = state.lensFacing == CameraSelector.LENS_FACING_FRONT,
             onSuccess = { uri ->
+                val isPortrait = state.mode == CameraMode.PORTRAIT
+                val autoEnh = state.settings.autoEnhanceEnabled
+                val shouldProcess = autoEnh || isPortrait ||
+                    state.selectedStyle != PhotoStyle.STANDARD ||
+                    state.settings.watermarkEnabled ||
+                    state.activeLmcPreset != null
+
+                if (shouldProcess) {
+                    _uiState.update { it.copy(isEnhancingPhoto = true) }
+                }
                 viewModelScope.launch {
                     mediaRepository.applyPostCaptureEffects(
                         uri = uri,
                         style = state.selectedStyle,
                         watermark = state.settings.watermarkEnabled,
-                        lmcPreset = state.activeLmcPreset
+                        lmcPreset = state.activeLmcPreset,
+                        autoEnhance = autoEnh,
+                        isPortrait = isPortrait,
+                        portraitLighting = state.portraitLighting,
+                        portraitApertureFStop = state.portraitApertureFStop,
+                        portraitRetouchStrength = state.settings.portraitRetouchStrength,
+                        focusNormalizedX = state.lastFocusNormX,
+                        focusNormalizedY = state.lastFocusNormY
                     )
+                    _uiState.update { it.copy(isEnhancingPhoto = false) }
                     refreshMedia()
-                }
-                val activeXml = state.activeLmcPreset
-                if (activeXml != null) {
-                    showBanner("Captured · ${activeXml.name}")
-                } else if (state.selectedStyle != PhotoStyle.STANDARD) {
-                    showBanner("Captured · ${state.selectedStyle.displayName}")
+                    val activeXml = state.activeLmcPreset
+                    val msg = buildString {
+                        when {
+                            isPortrait && autoEnh -> append("✨ Clean Portrait · ${state.portraitLighting.displayName}")
+                            isPortrait -> append("Portrait · ${state.portraitLighting.displayName}")
+                            autoEnh -> append("✨ Auto Enhanced · Clean HD")
+                            activeXml != null -> append("Captured · ${activeXml.name}")
+                            state.selectedStyle != PhotoStyle.STANDARD -> append("Captured · ${state.selectedStyle.displayName}")
+                        }
+                    }
+                    if (msg.isNotBlank()) showBanner(msg)
                 }
             },
             onError = { msg -> showBanner(msg) }
@@ -575,17 +637,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(editAdjustments = transform(it.editAdjustments)) }
     }
 
-    fun saveEditedPhoto() {
+    fun saveEditedPhoto(applyAutoEnhance: Boolean = false) {
         val uri = _uiState.value.selectedMediaUri ?: return
         val adj = _uiState.value.editAdjustments
         _uiState.update { it.copy(isSavingEdit = true) }
         viewModelScope.launch {
-            val saved = mediaRepository.saveEditedCopy(uri, adj)
+            val saved = mediaRepository.saveEditedCopy(uri, adj, applyAutoEnhance = applyAutoEnhance)
             _uiState.update { it.copy(isSavingEdit = false) }
             if (saved != null) {
                 refreshMedia()
                 _uiState.update { it.copy(selectedMediaUri = saved, screen = AppScreen.VIEWER, editAdjustments = EditAdjustments()) }
-                showBanner("Edited copy saved in original quality")
+                showBanner(if (applyAutoEnhance) "✨ Auto Enhanced copy saved in high quality" else "Edited copy saved in original quality")
             } else {
                 showBanner("Failed to save edited copy")
             }

@@ -101,9 +101,12 @@ import com.example.ui.components.HistogramGlassOverlay
 import com.example.ui.components.HorizonLevelOverlay
 import com.example.ui.components.LandscapeVideoHud
 import com.example.ui.components.LiquidGlassProDrawer
+import com.example.ui.components.PortraitFramingGuideOverlay
+import com.example.ui.components.PortraitModeDeck
 import com.example.ui.components.QuickControlsWidgetSheet
 import com.example.ui.components.TopTelemetryHudBar
 import com.example.ui.components.formatDuration
+import androidx.compose.material3.CircularProgressIndicator
 import com.example.ui.theme.GlassCircleButton
 import com.example.ui.theme.LiquidGold
 import com.example.ui.theme.OledBlack
@@ -264,6 +267,11 @@ fun CameraScreen(
                 GridLinesOverlay()
             }
 
+            // Portrait framing guide & lighting preview atmosphere
+            if (state.mode == CameraMode.PORTRAIT) {
+                PortraitFramingGuideOverlay(lighting = state.portraitLighting)
+            }
+
             // Horizon Level overlay
             if (state.settings.showLevel) {
                 HorizonLevelOverlay(
@@ -374,6 +382,7 @@ fun CameraScreen(
                         onToggleQuickControls = viewModel::toggleQuickControlsOverlay,
                         onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
                         onCycleFlash = viewModel::cycleFlash,
+                        onToggleAutoEnhance = viewModel::toggleAutoEnhance,
                         modifier = Modifier.padding(top = 4.dp)
                     )
 
@@ -417,9 +426,40 @@ fun CameraScreen(
                         } else if (state.mode == CameraMode.NIGHT) {
                             MiniModeBadge("NIGHT · ${if (state.capabilities.supportsNightExtension) "EXT" else "LOW-LIGHT"}")
                         } else if (state.mode == CameraMode.PORTRAIT) {
-                            MiniModeBadge("PORTRAIT · ${if (state.capabilities.supportsBokehExtension) "BOKEH" else "DEPTH"}")
+                            MiniModeBadge("PORTRAIT · ${String.format(java.util.Locale.US, "ƒ/%.1f", state.portraitApertureFStop)}")
                         } else if (state.mode == CameraMode.MACRO) {
                             MiniModeBadge("MACRO FOCUS")
+                        }
+                    }
+
+                    // Live Auto-Enhance / Clean HD processing indicator pill
+                    AnimatedVisibility(
+                        visible = state.isEnhancingPhoto,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .liquidGlassSurface(
+                                    shape = RoundedCornerShape(50),
+                                    fillColor = Color(0xCC161618),
+                                    active = true
+                                )
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(13.dp),
+                                color = LiquidGold,
+                                strokeWidth = 2.dp
+                            )
+                            Text(
+                                text = if (state.mode == CameraMode.PORTRAIT) "Processing Clean Portrait..." else "Enhancing Clean HD...",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = LiquidGold
+                            )
                         }
                     }
 
@@ -487,6 +527,18 @@ fun CameraScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    // Full Portrait Mode Suite Deck (Lighting + f-stop Bokeh Dial + Skin Cleanup)
+                    if (state.mode == CameraMode.PORTRAIT && state.activeProControl == ActiveProControl.NONE) {
+                        PortraitModeDeck(
+                            lighting = state.portraitLighting,
+                            apertureFStop = state.portraitApertureFStop,
+                            retouchStrength = state.settings.portraitRetouchStrength,
+                            onSelectLighting = viewModel::selectPortraitLighting,
+                            onSelectAperture = viewModel::setPortraitAperture,
+                            onSelectRetouch = viewModel::setPortraitRetouchStrength
+                        )
+                    }
+
                     // Zoom Pill Row (.5, 1x, 1.5x, 2, 4, 8 — matched to real hardware zoom range)
                     ZoomControlPillRow(
                         minZoom = state.capabilities.minZoom,

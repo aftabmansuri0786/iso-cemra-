@@ -230,22 +230,58 @@ class MediaRepository(private val context: Context) {
         uri: Uri,
         style: PhotoStyle,
         watermark: Boolean,
-        lmcPreset: LmcXmlPreset? = null
+        lmcPreset: LmcXmlPreset? = null,
+        autoEnhance: Boolean = false,
+        isPortrait: Boolean = false,
+        portraitLighting: PortraitLightingMode = PortraitLightingMode.NATURAL,
+        portraitApertureFStop: Float = 2.0f,
+        portraitRetouchStrength: Float = 0.35f,
+        focusNormalizedX: Float = 0.5f,
+        focusNormalizedY: Float = 0.42f
     ): Unit =
-        withContext(Dispatchers.IO) {
-            if (style == PhotoStyle.STANDARD && !watermark && lmcPreset == null) return@withContext
+        withContext(Dispatchers.Default) {
+            val needsProcessing = style != PhotoStyle.STANDARD ||
+                watermark ||
+                lmcPreset != null ||
+                autoEnhance ||
+                isPortrait
+            if (!needsProcessing) return@withContext
             runCatching {
-                val original = decodeOrientedBitmap(uri, maxDimension = 3200) ?: return@withContext
-                val adj = (lmcPreset?.toEditAdjustments() ?: EditAdjustments()).copy(style = style)
-                val edited = renderAdjustedBitmap(
-                    source = original,
-                    adjustments = adj,
-                    addWatermark = watermark
-                )
-                context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                    edited.compress(Bitmap.CompressFormat.JPEG, 96, out)
+                val original = decodeOrientedBitmap(uri, maxDimension = 3072) ?: return@withContext
+                val enhanced = if (autoEnhance || isPortrait) {
+                    com.example.camera.ImageEnhancer.process(
+                        source = original,
+                        autoEnhance = autoEnhance,
+                        isPortrait = isPortrait,
+                        portraitLighting = portraitLighting,
+                        apertureFStop = portraitApertureFStop,
+                        retouchStrength = portraitRetouchStrength,
+                        focusNormalizedX = focusNormalizedX,
+                        focusNormalizedY = focusNormalizedY
+                    )
+                } else {
+                    original
                 }
-                if (edited !== original) edited.recycle()
+
+                val needsOverlay = style != PhotoStyle.STANDARD || watermark || lmcPreset != null
+                val finalBmp = if (needsOverlay) {
+                    val adj = (lmcPreset?.toEditAdjustments() ?: EditAdjustments()).copy(style = style)
+                    renderAdjustedBitmap(
+                        source = enhanced,
+                        adjustments = adj,
+                        addWatermark = watermark
+                    )
+                } else {
+                    enhanced
+                }
+
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                        finalBmp.compress(Bitmap.CompressFormat.JPEG, 97, out)
+                    }
+                }
+                if (finalBmp !== enhanced && finalBmp !== original) finalBmp.recycle()
+                if (enhanced !== original) enhanced.recycle()
                 original.recycle()
             }.onFailure { Log.w(TAG, "Post-capture processing failed", it) }
         }
@@ -446,18 +482,37 @@ class MediaRepository(private val context: Context) {
         bitmap.setPixels(dst, 0, w, 0, 0, w, h)
     }
 
-    suspend fun saveEditedCopy(sourceUri: Uri, adjustments: EditAdjustments): Uri? =
-        withContext(Dispatchers.IO) {
+    suspend fun saveEditedCopy(
+        sourceUri: Uri,
+        adjustments: EditAdjustments,
+        applyAutoEnhance: Boolean = false
+    ): Uri? =
+        withContext(Dispatchers.Default) {
             runCatching {
                 val src = decodeOrientedBitmap(sourceUri, maxDimension = 3600) ?: return@withContext null
-                val edited = renderAdjustedBitmap(src, adjustments, addWatermark = false)
-                val values = newImageContentValues(extension = "jpg", mimeType = "image/jpeg")
-                val outUri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: throw IOException("Failed to create MediaStore output URI")
-                context.contentResolver.openOutputStream(outUri)?.use { out ->
-                    edited.compress(Bitmap.CompressFormat.JPEG, 96, out)
+                val base = if (applyAutoEnhance) {
+                    com.example.camera.ImageEnhancer.process(
+                        source = src,
+                        autoEnhance = true,
+                        isPortrait = false,
+                        portraitLighting = PortraitLightingMode.NATURAL,
+                        apertureFStop = 16f
+                    )
+                } else {
+                    src
                 }
-                if (edited !== src) edited.recycle()
+                val edited = renderAdjustedBitmap(base, adjustments, addWatermark = false)
+                val outUri = withContext(Dispatchers.IO) {
+                    val values = newImageContentValues(extension = "jpg", mimeType = "image/jpeg")
+                    val target = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IOException("Failed to create MediaStore output URI")
+                    context.contentResolver.openOutputStream(target)?.use { out ->
+                        edited.compress(Bitmap.CompressFormat.JPEG, 97, out)
+                    }
+                    target
+                }
+                if (edited !== base && edited !== src) edited.recycle()
+                if (base !== src) base.recycle()
                 src.recycle()
                 outUri
             }.onFailure { Log.w(TAG, "Error saving edited copy", it) }.getOrNull()

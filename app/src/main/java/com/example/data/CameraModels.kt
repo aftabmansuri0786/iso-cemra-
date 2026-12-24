@@ -241,6 +241,20 @@ data class StorageInfo(
     }
 }
 
+enum class PortraitLightingMode(
+    val shortLabel: String,
+    val displayName: String
+) {
+    NATURAL("NATURAL", "Natural Light"),
+    STUDIO("STUDIO", "Studio Light"),
+    CONTOUR("CONTOUR", "Contour Light"),
+    STAGE("STAGE", "Stage Light"),
+    STAGE_MONO("MONO", "Stage Mono"),
+    HIGH_KEY_MONO("HI-KEY", "High-Key Mono")
+}
+
+val PortraitApertureSteps: List<Float> = listOf(1.4f, 1.8f, 2.0f, 2.8f, 4.0f, 5.6f, 8.0f, 11.0f, 16.0f)
+
 data class CameraSettings(
     val photoResolution: String = "Max (12MP+)",
     val videoResolution: VideoResolutionOption = VideoResolutionOption.FHD_1080,
@@ -255,6 +269,8 @@ data class CameraSettings(
     val hapticFeedback: Boolean = true,
     val mirrorFrontCamera: Boolean = true,
     val saveRawWhenSupported: Boolean = false,
+    val autoEnhanceEnabled: Boolean = true,
+    val portraitRetouchStrength: Float = 0.35f,
     val darkMode: Boolean = true,
     val languageCode: String = "en",
     val saveLocationLabel: String = "DCIM/CameraPro"

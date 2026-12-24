@@ -246,6 +246,29 @@ fun SettingsScreen(
 
             // COMPOSITION & CAPTURE
             SettingsGroup(title = "COMPOSITION & CONTROLS", fillColor = cardFill) {
+                ToggleRow("Auto Enhance (Clean HD)", settings.autoEnhanceEnabled, ink) { v ->
+                    onUpdateSettings { it.copy(autoEnhanceEnabled = v) }
+                }
+                RowDivider()
+                SelectorRow(
+                    title = "Portrait Skin Cleanup",
+                    options = listOf("Off", "Soft", "Clean"),
+                    selected = when {
+                        settings.portraitRetouchStrength < 0.1f -> "Off"
+                        settings.portraitRetouchStrength < 0.52f -> "Soft"
+                        else -> "Clean"
+                    },
+                    onSelect = { lbl ->
+                        val valFloat = when (lbl) {
+                            "Off" -> 0f
+                            "Soft" -> 0.35f
+                            else -> 0.7f
+                        }
+                        onUpdateSettings { it.copy(portraitRetouchStrength = valFloat) }
+                    },
+                    ink = ink
+                )
+                RowDivider()
                 ToggleRow("Rule-of-Thirds Grid", settings.showGrid, ink) { v ->
                     onUpdateSettings { it.copy(showGrid = v) }
                 }
