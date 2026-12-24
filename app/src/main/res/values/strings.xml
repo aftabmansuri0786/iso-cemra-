@@ -1,0 +1,30 @@
+<resources>
+    <string name="app_name">iPhone Camera Pro</string>
+    <string name="camera_permission_title">Camera Access</string>
+    <string name="camera_permission_subtitle">Grant camera and microphone access to capture photos and record 4K video with Liquid Glass Pro controls.</string>
+    <string name="allow_access">Enable Camera</string>
+    <string name="open_settings">Open Settings</string>
+    <string name="mode_photo">PHOTO</string>
+    <string name="mode_portrait">PORTRAIT</string>
+    <string name="mode_night">NIGHT</string>
+    <string name="mode_video">VIDEO</string>
+    <string name="mode_cinematic">CINEMATIC</string>
+    <string name="mode_slomo">SLO-MO</string>
+    <string name="mode_timelapse">TIME-LAPSE</string>
+    <string name="mode_pano">PANO</string>
+    <string name="mode_macro">MACRO</string>
+    <string name="mode_pro">PRO</string>
+    <string name="tab_photos">Photos</string>
+    <string name="tab_videos">Videos</string>
+    <string name="gallery_empty_title">No Captures Yet</string>
+    <string name="gallery_empty_subtitle">Photos and videos captured with iPhone Camera Pro will appear here.</string>
+    <string name="settings_title">Camera Settings</string>
+    <string name="editor_title">Edit Photo</string>
+    <string name="save_copy">Save Copy</string>
+    <string name="reset">Reset</string>
+    <string name="cancel">Cancel</string>
+    <string name="done">Done</string>
+    <string name="share">Share</string>
+    <string name="delete">Delete</string>
+    <string name="edit">Edit</string>
+</resources>

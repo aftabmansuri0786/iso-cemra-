@@ -1,0 +1,30 @@
+<resources>
+    <string name="app_name">iPhone Camera Pro</string>
+    <string name="camera_permission_title">कैमरा अनुमति</string>
+    <string name="camera_permission_subtitle">लिक्विड ग्लास प्रो कंट्रोल के साथ फ़ोटो और 4K वीडियो रिकॉर्ड करने के लिए कैमरा और माइक्रोफ़ोन की अनुमति दें।</string>
+    <string name="allow_access">कैमरा चालू करें</string>
+    <string name="open_settings">सेटिंग्स खोलें</string>
+    <string name="mode_photo">फ़ोटो</string>
+    <string name="mode_portrait">पोर्ट्रेट</string>
+    <string name="mode_night">नाइट</string>
+    <string name="mode_video">वीडियो</string>
+    <string name="mode_cinematic">सिनेमैटिक</string>
+    <string name="mode_slomo">स्लो-मो</string>
+    <string name="mode_timelapse">टाइम-लैप्स</string>
+    <string name="mode_pano">पैनो</string>
+    <string name="mode_macro">मैक्रो</string>
+    <string name="mode_pro">प्रो</string>
+    <string name="tab_photos">फ़ोटो</string>
+    <string name="tab_videos">वीडियो</string>
+    <string name="gallery_empty_title">अभी कोई कैप्चर नहीं</string>
+    <string name="gallery_empty_subtitle">iPhone Camera Pro से खींची गई फ़ोटो और वीडियो यहाँ दिखेंगे।</string>
+    <string name="settings_title">कैमरा सेटिंग्स</string>
+    <string name="editor_title">फ़ोटो संपादित करें</string>
+    <string name="save_copy">कॉपी सहेजें</string>
+    <string name="reset">रीसेट</string>
+    <string name="cancel">रद्द करें</string>
+    <string name="done">पूर्ण</string>
+    <string name="share">शेयर करें</string>
+    <string name="delete">हटाएं</string>
+    <string name="edit">संपादित करें</string>
+</resources>

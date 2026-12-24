@@ -1,0 +1,6 @@
+{
+  "name": "iPhone Camera Pro",
+  "description": "Professional camera app with Liquid Glass UI, real CameraX & Camera2 manual Pro controls, video recording, gallery, and photo editor.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
