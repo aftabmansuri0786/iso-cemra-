@@ -13,22 +13,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
-      - name: Set up Android SDK
+      - name: Accept Android SDK licenses & install required SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: "tools platform-tools"
+
+      - name: Ensure compileSdk 37 and build-tools installed
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-37" "build-tools;36.0.0" || sdkmanager "platforms;android-36" "build-tools;36.0.0" || true
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
 
-      - name: Generate CI debug.keystore if missing
+      - name: Create CI .env and debug.keystore if missing
         run: |
+          [ -f .env ] || cp .env.example .env || touch .env
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
               -keystore debug.keystore \
@@ -41,18 +49,13 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Make gradlew executable if present
-        run: |
-          if [ -f ./gradlew ]; then
-            chmod +x ./gradlew
-          fi
-
       - name: Build Debug APK
         run: |
           if [ -f ./gradlew ]; then
-            ./gradlew :app:assembleDebug --stacktrace
+            chmod +x ./gradlew
+            ./gradlew :app:assembleDebug --no-configuration-cache --stacktrace
           else
-            gradle :app:assembleDebug --stacktrace
+            gradle :app:assembleDebug --no-configuration-cache --stacktrace
           fi
 
       - name: Upload Debug APK artifact
