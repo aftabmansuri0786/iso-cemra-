@@ -7,7 +7,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import android.graphics.Bitmap
+import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -80,21 +83,31 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -102,6 +115,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.ActiveProControl
 import com.example.data.AspectRatioOption
+import com.example.data.AutoEnhanceLevel
+import com.example.data.CameraMode
 import com.example.data.FlashMode
 import com.example.data.HardwareCapabilities
 import com.example.data.HistogramData
@@ -198,30 +213,64 @@ fun TopTelemetryHudBar(
                     )
                 }
 
-                // One-tap Auto Enhance (Clean HD on every shot) toggle button
-                GlassCircleButton(
-                    onClick = onToggleAutoEnhance,
-                    visualSize = 36.dp,
-                    active = state.settings.autoEnhanceEnabled,
-                    contentDescription = "Auto Enhance clean photo",
-                    testTag = "auto_enhance_button"
+                // One-tap Auto AI Enhance cycle (Off -> Clean HD -> Ultra AI -> Off)
+                val enhanceActive = state.settings.autoEnhanceEnabled && state.settings.autoEnhanceLevel != AutoEnhanceLevel.OFF
+                val isUltraEnhance = enhanceActive && state.settings.autoEnhanceLevel == AutoEnhanceLevel.ULTRA
+                Row(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 40.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(
+                            when {
+                                isUltraEnhance -> LiquidGold
+                                enhanceActive -> Color(0x33FFD60A)
+                                else -> Color(0x55222224)
+                            }
+                        )
+                        .border(
+                            width = if (enhanceActive) 1.dp else 0.7.dp,
+                            color = if (enhanceActive) LiquidGold else Color(0x33FFFFFF),
+                            shape = RoundedCornerShape(50)
+                        )
+                        .testTag("auto_enhance_button")
+                        .clickable(onClick = onToggleAutoEnhance)
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.AutoAwesome,
-                        contentDescription = null,
-                        tint = if (state.settings.autoEnhanceEnabled) LiquidGold else TitaniumWhite.copy(alpha = 0.72f),
-                        modifier = Modifier.size(18.dp)
+                        contentDescription = "Auto AI Enhance ${state.settings.autoEnhanceLevel.displayName}",
+                        tint = when {
+                            isUltraEnhance -> OledBlack
+                            enhanceActive -> LiquidGold
+                            else -> TitaniumWhite.copy(alpha = 0.72f)
+                        },
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = when {
+                            isUltraEnhance -> "AI+"
+                            enhanceActive -> "HD"
+                            else -> "OFF"
+                        },
+                        style = TelemetryLabelStyle.copy(fontSize = 8.5.sp, fontWeight = FontWeight.Bold),
+                        color = when {
+                            isUltraEnhance -> OledBlack
+                            enhanceActive -> LiquidGold
+                            else -> TitaniumSecondary
+                        }
                     )
                 }
             }
 
             // Center Resolution / Format indicator pill
             val resBadge = if (state.mode.isVideo) {
-                "${state.settings.videoResolution.label} · ${state.settings.videoFrameRate.label}"
+                "${state.settings.videoResolution.label}·${state.settings.videoFrameRate.label}"
             } else {
                 buildString {
-                    append(state.capabilities.maxPhotoSizeLabel)
-                    if (state.isHdrEnabled) append(" · HDR")
+                    append(state.capabilities.maxPhotoSizeLabel.replace(" ", ""))
+                    if (state.isHdrEnabled) append("·HDR")
                 }
             }
             Box(
@@ -231,12 +280,14 @@ fun TopTelemetryHudBar(
                         fillColor = Color(0x66161618),
                         active = state.isProModeActive
                     )
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 Text(
                     text = resBadge,
-                    style = TelemetryTextStyle.copy(fontSize = 11.sp),
-                    color = if (state.isProModeActive) LiquidGold else TitaniumWhite
+                    style = TelemetryTextStyle.copy(fontSize = 10.sp),
+                    color = if (state.isProModeActive) LiquidGold else TitaniumWhite,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
 
@@ -309,12 +360,17 @@ fun TopTelemetryHudBar(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            val apertureVal = state.capabilities.apertureValues
-                .getOrElse(state.selectedApertureIndex) { 1.8f }
+            val blurOn = state.mode == CameraMode.PORTRAIT || (state.lensBlurEnabled && state.portraitApertureFStop < 15.5f)
+            val apertureVal = if (blurOn) {
+                state.portraitApertureFStop
+            } else {
+                state.capabilities.apertureValues.getOrElse(state.selectedApertureIndex) { 1.8f }
+            }
             TelemetryChip(
-                value = String.format(Locale.US, "%.1f", apertureVal),
-                subIcon = Icons.Rounded.Camera,
-                selected = state.activeProControl == ActiveProControl.APERTURE,
+                value = String.format(Locale.US, "ƒ%.1f", apertureVal),
+                subLabel = if (blurOn) "BLUR" else null,
+                subIcon = if (blurOn) null else Icons.Rounded.Camera,
+                selected = state.activeProControl == ActiveProControl.APERTURE || blurOn,
                 onClick = { onSelectPro(ActiveProControl.APERTURE) },
                 testTag = "hud_aperture"
             )
@@ -579,6 +635,8 @@ fun LiquidGlassProDrawer(
     onSelectFocus: (Float) -> Unit,
     onSelectExposure: (Int) -> Unit,
     onSelectAperture: (Int) -> Unit,
+    onSelectBlurAperture: (Float) -> Unit,
+    onToggleLensBlur: () -> Unit,
     onSelectStyle: (PhotoStyle) -> Unit,
     onImportXml: () -> Unit,
     onSelectLmcPreset: (String?) -> Unit,
@@ -641,7 +699,7 @@ fun LiquidGlassProDrawer(
                         ActiveProControl.FOCUS -> state.manualFocusNormalized != null
                         ActiveProControl.EXPOSURE -> state.exposureCompIndex != 0
                         ActiveProControl.STYLE -> state.selectedStyle != PhotoStyle.STANDARD
-                        ActiveProControl.APERTURE -> state.selectedApertureIndex != 0
+                        ActiveProControl.APERTURE -> state.lensBlurEnabled && state.portraitApertureFStop < 15.5f
                         ActiveProControl.NONE -> false
                     }
                     GlassCircleButton(
@@ -821,50 +879,78 @@ fun LiquidGlassProDrawer(
                     }
 
                     ActiveProControl.APERTURE -> {
-                        val values = state.capabilities.apertureValues
-                        val activeVal = values.getOrElse(state.selectedApertureIndex) { 1.8f }
-                        Text(
-                            text = String.format(Locale.US, "ƒ %.1f", activeVal),
-                            style = ReadoutLargeStyle,
-                            color = TitaniumWhite
-                        )
-                        Spacer(modifier = Modifier.height(14.dp))
+                        val isBlurOn = state.mode == CameraMode.PORTRAIT || (state.lensBlurEnabled && state.portraitApertureFStop < 15.5f)
+                        val activeF = state.portraitApertureFStop
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceEvenly,
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Text(
-                                text = "OPTICAL",
-                                style = TelemetryLabelStyle,
-                                color = TitaniumSecondary
+                                text = if (isBlurOn) String.format(Locale.US, "ƒ/%.1f", activeF) else "OPTICAL OFF",
+                                style = ReadoutLargeStyle,
+                                color = if (isBlurOn) LiquidGold else TitaniumWhite
                             )
-                            values.forEachIndexed { idx, ap ->
-                                val selected = state.selectedApertureIndex == idx
-                                Column(
-                                    modifier = Modifier
-                                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                        .clickable { onSelectAperture(idx) },
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.Center
-                                ) {
+                            Box(
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 36.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (isBlurOn) LiquidGold else Color(0x553A3A3C))
+                                    .border(0.8.dp, if (isBlurOn) LiquidGold else Color(0x40FFFFFF), RoundedCornerShape(50))
+                                    .testTag("toggle_lens_blur_pill")
+                                    .clickable(onClick = onToggleLensBlur)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (isBlurOn) "BLUR ON" else "BLUR OFF",
+                                    style = TelemetryLabelStyle.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold),
+                                    color = if (isBlurOn) OledBlack else TitaniumWhite
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Slide for live creamy background blur (ƒ/1.4 strong → ƒ/16 sharp)",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 10.5.sp),
+                            color = TitaniumSecondary
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val blurIdx = PortraitApertureSteps
+                            .indexOfFirst { abs(it - activeF) < 0.05f }
+                            .coerceAtLeast(0)
+                        TickDialSelector(
+                            items = PortraitApertureSteps.map { String.format(Locale.US, "ƒ/%.1f", it) },
+                            selectedIndex = blurIdx,
+                            onSelectIndex = { idx ->
+                                PortraitApertureSteps.getOrNull(idx)?.let(onSelectBlurAperture)
+                            }
+                        )
+                        val hwValues = state.capabilities.apertureValues
+                        if (hwValues.size > 1) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("HW", style = TelemetryLabelStyle, color = TitaniumSecondary)
+                                hwValues.forEachIndexed { idx, ap ->
+                                    val selected = state.selectedApertureIndex == idx
                                     Box(
                                         modifier = Modifier
-                                            .size(if (selected) 16.dp else 12.dp)
-                                            .clip(CircleShape)
-                                            .background(if (selected) LiquidGold else Color.Transparent)
-                                            .border(
-                                                width = 1.6.dp,
-                                                color = if (selected) LiquidGold else TitaniumWhite,
-                                                shape = CircleShape
-                                            )
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = String.format(Locale.US, "ƒ/%.1f", ap),
-                                        style = TelemetryLabelStyle,
-                                        color = if (selected) LiquidGold else TitaniumSecondary
-                                    )
+                                            .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
+                                            .clip(RoundedCornerShape(50))
+                                            .background(if (selected) Color(0x33FFD60A) else Color.Transparent)
+                                            .clickable { onSelectAperture(idx) }
+                                            .padding(horizontal = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = String.format(Locale.US, "ƒ/%.1f", ap),
+                                            style = TelemetryLabelStyle,
+                                            color = if (selected) LiquidGold else TitaniumSecondary
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1489,18 +1575,25 @@ fun PortraitFramingGuideOverlay(
     modifier: Modifier = Modifier
 ) {
     val accent = when (lighting) {
-        PortraitLightingMode.STAGE, PortraitLightingMode.STAGE_MONO -> Color.Black.copy(alpha = 0.42f)
-        PortraitLightingMode.HIGH_KEY_MONO -> Color.White.copy(alpha = 0.25f)
-        else -> Color.Transparent
+        PortraitLightingMode.STUDIO -> Color(0x28FFF4DC)
+        PortraitLightingMode.CONTOUR -> Color.Black.copy(alpha = 0.45f)
+        PortraitLightingMode.STAGE, PortraitLightingMode.STAGE_MONO -> Color.Black.copy(alpha = 0.72f)
+        PortraitLightingMode.HIGH_KEY_MONO -> Color.White.copy(alpha = 0.45f)
+        PortraitLightingMode.NATURAL -> Color.Transparent
     }
     Box(modifier = modifier.fillMaxSize()) {
         if (accent != Color.Transparent) {
             Canvas(modifier = Modifier.fillMaxSize()) {
+                val colors = if (lighting == PortraitLightingMode.STUDIO) {
+                    listOf(accent, Color.Transparent)
+                } else {
+                    listOf(Color.Transparent, accent)
+                }
                 drawRect(
                     brush = Brush.radialGradient(
-                        colors = listOf(Color.Transparent, accent),
+                        colors = colors,
                         center = Offset(size.width * 0.5f, size.height * 0.42f),
-                        radius = size.minDimension * 0.72f
+                        radius = size.minDimension * 0.74f
                     )
                 )
             }
@@ -1514,20 +1607,101 @@ fun PortraitFramingGuideOverlay(
         ) {
             val stroke = 1.4.dp.toPx()
             val len = 20.dp.toPx()
-            val c = LiquidGold.copy(alpha = 0.52f)
-            // Top-left
+            val c = LiquidGold.copy(alpha = 0.55f)
             drawLine(c, Offset(0f, 0f), Offset(len, 0f), stroke)
             drawLine(c, Offset(0f, 0f), Offset(0f, len), stroke)
-            // Top-right
             drawLine(c, Offset(size.width, 0f), Offset(size.width - len, 0f), stroke)
             drawLine(c, Offset(size.width, 0f), Offset(size.width, len), stroke)
-            // Bottom-left
             drawLine(c, Offset(0f, size.height), Offset(len, size.height), stroke)
             drawLine(c, Offset(0f, size.height), Offset(0f, size.height - len), stroke)
-            // Bottom-right
             drawLine(c, Offset(size.width, size.height), Offset(size.width - len, size.height), stroke)
             drawLine(c, Offset(size.width, size.height), Offset(size.width, size.height - len), stroke)
         }
     }
 }
 
+/**
+ * Real-time lightweight optical bokeh overlay for live viewfinder blur preview.
+ * Captures a tiny downsampled frame from PreviewView (TextureView), applies creamy blur off the UI thread,
+ * and masks out the focus center using DstOut so the subject remains razor sharp at full hardware FPS.
+ */
+@Composable
+fun LiveBokehPreviewOverlay(
+    previewView: PreviewView,
+    blurStrength: Float,
+    focusXNorm: Float,
+    focusYNorm: Float,
+    modifier: Modifier = Modifier
+) {
+    if (blurStrength <= 0.04f) return
+    val clampedBlur = blurStrength.coerceIn(0f, 1f)
+    var blurredFrame by remember { androidx.compose.runtime.mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(previewView, (clampedBlur * 10f).roundToInt()) {
+        while (isActive) {
+            val snap = if (previewView.width > 0 && previewView.height > 0) {
+                grabTinyPreviewFrame(previewView, 96, 128)
+            } else null
+
+            if (snap != null) {
+                val processed = withContext(Dispatchers.Default) {
+                    runCatching {
+                        com.example.camera.ImageEnhancer.createLiveBlurPreview(snap, clampedBlur)
+                    }.getOrNull()
+                }
+                if (processed != null) {
+                    blurredFrame = processed
+                }
+            }
+            delay(130L)
+        }
+    }
+
+    val bmp = blurredFrame
+    if (bmp != null && !bmp.isRecycled) {
+        val alphaAmt = (0.38f + clampedBlur * 0.58f).coerceIn(0f, 0.96f)
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                .drawWithContent {
+                    drawContent()
+                    val cx = size.width * focusXNorm.coerceIn(0.18f, 0.82f)
+                    val cy = size.height * focusYNorm.coerceIn(0.18f, 0.74f)
+                    val punchRadius = size.minDimension * (0.42f + (1f - clampedBlur) * 0.22f)
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            0.0f to Color.Black,
+                            0.48f to Color.Black,
+                            1.0f to Color.Transparent,
+                            center = Offset(cx, cy),
+                            radius = punchRadius
+                        ),
+                        blendMode = BlendMode.DstOut
+                    )
+                }
+        ) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                alpha = alphaAmt,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
+private fun grabTinyPreviewFrame(previewView: PreviewView, w: Int = 96, h: Int = 128): Bitmap? {
+    for (i in 0 until previewView.childCount) {
+        val child = previewView.getChildAt(i)
+        if (child is android.view.TextureView && child.isAvailable) {
+            return runCatching { child.getBitmap(w, h) }.getOrNull()
+        }
+    }
+    return runCatching { previewView.bitmap }.getOrNull()?.let { full ->
+        val tiny = Bitmap.createScaledBitmap(full, w, h, true)
+        if (tiny !== full) full.recycle()
+        tiny
+    }
+}

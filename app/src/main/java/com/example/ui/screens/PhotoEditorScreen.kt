@@ -61,6 +61,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.data.AutoEnhanceLevel
 import com.example.data.CropRatio
 import com.example.data.EditAdjustments
 import com.example.data.LmcXmlPreset
@@ -103,6 +104,7 @@ fun PhotoEditorScreen(
     mediaRepository: MediaRepository,
     adjustments: EditAdjustments,
     lmcPresets: List<LmcXmlPreset>,
+    enhanceLevel: AutoEnhanceLevel = AutoEnhanceLevel.ULTRA,
     isSaving: Boolean,
     onUpdateAdjustments: ((EditAdjustments) -> EditAdjustments) -> Unit,
     onSave: (applyAutoEnhance: Boolean) -> Unit,
@@ -147,7 +149,9 @@ fun PhotoEditorScreen(
                 com.example.camera.ImageEnhancer.process(
                     source = src,
                     autoEnhance = true,
+                    enhanceLevel = if (enhanceLevel == AutoEnhanceLevel.OFF) AutoEnhanceLevel.CLEAN_HD else enhanceLevel,
                     isPortrait = false,
+                    applyBlurLens = false,
                     portraitLighting = com.example.data.PortraitLightingMode.NATURAL,
                     apertureFStop = 16f
                 )

@@ -226,13 +226,55 @@ class MediaRepository(private val context: Context) {
         }.getOrDefault(StorageInfo())
     }
 
+    private val preservedExifTags = arrayOf(
+        ExifInterface.TAG_MAKE,
+        ExifInterface.TAG_MODEL,
+        ExifInterface.TAG_F_NUMBER,
+        ExifInterface.TAG_EXPOSURE_TIME,
+        ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+        ExifInterface.TAG_FOCAL_LENGTH,
+        ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+        ExifInterface.TAG_DATETIME,
+        ExifInterface.TAG_DATETIME_ORIGINAL,
+        ExifInterface.TAG_WHITE_BALANCE,
+        ExifInterface.TAG_FLASH,
+        ExifInterface.TAG_EXPOSURE_BIAS_VALUE
+    )
+
+    private fun readExifTags(uri: Uri): Map<String, String> = runCatching {
+        val map = mutableMapOf<String, String>()
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            val exif = ExifInterface(stream)
+            for (tag in preservedExifTags) {
+                exif.getAttribute(tag)?.let { map[tag] = it }
+            }
+        }
+        map
+    }.getOrDefault(emptyMap())
+
+    private fun writeExifTags(uri: Uri, tags: Map<String, String>, width: Int, height: Int) {
+        if (tags.isEmpty() && width <= 0) return
+        runCatching {
+            context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val exif = ExifInterface(pfd.fileDescriptor)
+                for ((k, v) in tags) exif.setAttribute(k, v)
+                exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                if (width > 0) exif.setAttribute(ExifInterface.TAG_IMAGE_WIDTH, width.toString())
+                if (height > 0) exif.setAttribute(ExifInterface.TAG_IMAGE_LENGTH, height.toString())
+                exif.saveAttributes()
+            }
+        }
+    }
+
     suspend fun applyPostCaptureEffects(
         uri: Uri,
         style: PhotoStyle,
         watermark: Boolean,
         lmcPreset: LmcXmlPreset? = null,
         autoEnhance: Boolean = false,
+        enhanceLevel: AutoEnhanceLevel = if (autoEnhance) AutoEnhanceLevel.CLEAN_HD else AutoEnhanceLevel.OFF,
         isPortrait: Boolean = false,
+        applyBlurLens: Boolean = isPortrait,
         portraitLighting: PortraitLightingMode = PortraitLightingMode.NATURAL,
         portraitApertureFStop: Float = 2.0f,
         portraitRetouchStrength: Float = 0.35f,
@@ -240,19 +282,24 @@ class MediaRepository(private val context: Context) {
         focusNormalizedY: Float = 0.42f
     ): Unit =
         withContext(Dispatchers.Default) {
+            val doEnhance = autoEnhance && enhanceLevel != AutoEnhanceLevel.OFF
             val needsProcessing = style != PhotoStyle.STANDARD ||
                 watermark ||
                 lmcPreset != null ||
-                autoEnhance ||
-                isPortrait
+                doEnhance ||
+                isPortrait ||
+                (applyBlurLens && portraitApertureFStop < 15.5f)
             if (!needsProcessing) return@withContext
             runCatching {
-                val original = decodeOrientedBitmap(uri, maxDimension = 3072) ?: return@withContext
-                val enhanced = if (autoEnhance || isPortrait) {
+                val exifTags = readExifTags(uri)
+                val original = decodeOrientedBitmap(uri, maxDimension = 4096) ?: return@withContext
+                val enhanced = if (doEnhance || isPortrait || (applyBlurLens && portraitApertureFStop < 15.5f)) {
                     com.example.camera.ImageEnhancer.process(
                         source = original,
-                        autoEnhance = autoEnhance,
+                        autoEnhance = doEnhance,
+                        enhanceLevel = enhanceLevel,
                         isPortrait = isPortrait,
+                        applyBlurLens = applyBlurLens,
                         portraitLighting = portraitLighting,
                         apertureFStop = portraitApertureFStop,
                         retouchStrength = portraitRetouchStrength,
@@ -275,10 +322,13 @@ class MediaRepository(private val context: Context) {
                     enhanced
                 }
 
+                val outW = finalBmp.width
+                val outH = finalBmp.height
                 withContext(Dispatchers.IO) {
                     context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                        finalBmp.compress(Bitmap.CompressFormat.JPEG, 97, out)
+                        finalBmp.compress(Bitmap.CompressFormat.JPEG, 98, out)
                     }
+                    writeExifTags(uri, exifTags, outW, outH)
                 }
                 if (finalBmp !== enhanced && finalBmp !== original) finalBmp.recycle()
                 if (enhanced !== original) enhanced.recycle()
@@ -395,24 +445,24 @@ class MediaRepository(private val context: Context) {
             applyFastSharpen(output, adjustments.sharpness * 0.45f)
         }
 
-        // 5. Optional subtle portrait radial vignette / edge softness
-        if (adjustments.portraitBlur > 0.05f) {
-            val blurPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-            val grad = android.graphics.RadialGradient(
-                output.width * 0.5f,
-                output.height * 0.45f,
-                min(output.width, output.height) * 0.72f,
-                intArrayOf(Color.TRANSPARENT, Color.argb((adjustments.portraitBlur * 115).toInt(), 0, 0, 0)),
-                floatArrayOf(0.5f, 1f),
-                android.graphics.Shader.TileMode.CLAMP
+        // 5. Real creamy optical background bokeh blur for Depth Blur slider
+        val finalOutput = if (adjustments.portraitBlur > 0.05f) {
+            val bokeh = com.example.camera.ImageEnhancer.applyQuickBokeh(
+                source = output,
+                blurStrength = adjustments.portraitBlur.coerceIn(0f, 1f)
             )
-            blurPaint.shader = grad
-            canvas.drawRect(0f, 0f, output.width.toFloat(), output.height.toFloat(), blurPaint)
+            if (bokeh !== output) {
+                output.recycle()
+            }
+            bokeh
+        } else {
+            output
         }
+        val finalCanvas = if (finalOutput !== output) Canvas(finalOutput) else canvas
 
         // 6. Optional clean Pro Watermark
         if (addWatermark) {
-            val textSize = max(24f, output.width * 0.022f)
+            val textSize = max(24f, finalOutput.width * 0.022f)
             val wmPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.argb(215, 255, 255, 255)
                 this.textSize = textSize
@@ -424,13 +474,13 @@ class MediaRepository(private val context: Context) {
             }
             val pad = textSize * 1.1f
             val label = "iPhone Camera Pro"
-            canvas.drawCircle(pad + textSize * 0.25f, output.height - pad - textSize * 0.34f, textSize * 0.22f, dotPaint)
-            canvas.drawText(label, pad + textSize * 0.7f, output.height - pad, wmPaint)
+            finalCanvas.drawCircle(pad + textSize * 0.25f, finalOutput.height - pad - textSize * 0.34f, textSize * 0.22f, dotPaint)
+            finalCanvas.drawText(label, pad + textSize * 0.7f, finalOutput.height - pad, wmPaint)
         }
 
         if (cropped !== source) cropped.recycle()
         if (transformed !== cropped && transformed !== source) transformed.recycle()
-        return output
+        return finalOutput
     }
 
     private fun computeCropRect(w: Int, h: Int, ratio: CropRatio): RectF {
@@ -485,16 +535,20 @@ class MediaRepository(private val context: Context) {
     suspend fun saveEditedCopy(
         sourceUri: Uri,
         adjustments: EditAdjustments,
-        applyAutoEnhance: Boolean = false
+        applyAutoEnhance: Boolean = false,
+        enhanceLevel: AutoEnhanceLevel = AutoEnhanceLevel.CLEAN_HD
     ): Uri? =
         withContext(Dispatchers.Default) {
             runCatching {
-                val src = decodeOrientedBitmap(sourceUri, maxDimension = 3600) ?: return@withContext null
+                val exifTags = readExifTags(sourceUri)
+                val src = decodeOrientedBitmap(sourceUri, maxDimension = 4096) ?: return@withContext null
                 val base = if (applyAutoEnhance) {
                     com.example.camera.ImageEnhancer.process(
                         source = src,
                         autoEnhance = true,
+                        enhanceLevel = enhanceLevel,
                         isPortrait = false,
+                        applyBlurLens = false,
                         portraitLighting = PortraitLightingMode.NATURAL,
                         apertureFStop = 16f
                     )
@@ -502,13 +556,16 @@ class MediaRepository(private val context: Context) {
                     src
                 }
                 val edited = renderAdjustedBitmap(base, adjustments, addWatermark = false)
+                val outW = edited.width
+                val outH = edited.height
                 val outUri = withContext(Dispatchers.IO) {
                     val values = newImageContentValues(extension = "jpg", mimeType = "image/jpeg")
                     val target = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                         ?: throw IOException("Failed to create MediaStore output URI")
                     context.contentResolver.openOutputStream(target)?.use { out ->
-                        edited.compress(Bitmap.CompressFormat.JPEG, 97, out)
+                        edited.compress(Bitmap.CompressFormat.JPEG, 98, out)
                     }
+                    writeExifTags(target, exifTags, outW, outH)
                     target
                 }
                 if (edited !== base && edited !== src) edited.recycle()

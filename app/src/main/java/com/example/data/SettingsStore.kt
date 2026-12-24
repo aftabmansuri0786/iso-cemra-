@@ -30,6 +30,7 @@ class SettingsStore(private val context: Context) {
         val MIRROR_FRONT = booleanPreferencesKey("mirror_front")
         val SAVE_RAW = booleanPreferencesKey("save_raw")
         val AUTO_ENHANCE = booleanPreferencesKey("auto_enhance")
+        val AUTO_ENHANCE_LEVEL = stringPreferencesKey("auto_enhance_level")
         val PORTRAIT_RETOUCH = floatPreferencesKey("portrait_retouch")
         val DARK_MODE = booleanPreferencesKey("dark_mode")
         val LANGUAGE = stringPreferencesKey("language_code")
@@ -79,6 +80,9 @@ class SettingsStore(private val context: Context) {
         mirrorFrontCamera = prefs[Keys.MIRROR_FRONT] ?: true,
         saveRawWhenSupported = prefs[Keys.SAVE_RAW] ?: false,
         autoEnhanceEnabled = prefs[Keys.AUTO_ENHANCE] ?: true,
+        autoEnhanceLevel = prefs[Keys.AUTO_ENHANCE_LEVEL]?.let { name ->
+            AutoEnhanceLevel.entries.firstOrNull { it.name == name }
+        } ?: if (prefs[Keys.AUTO_ENHANCE] == false) AutoEnhanceLevel.OFF else AutoEnhanceLevel.CLEAN_HD,
         portraitRetouchStrength = prefs[Keys.PORTRAIT_RETOUCH] ?: 0.35f,
         darkMode = prefs[Keys.DARK_MODE] ?: true,
         languageCode = prefs[Keys.LANGUAGE] ?: "en"
@@ -102,7 +106,8 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.HAPTIC] = next.hapticFeedback
             prefs[Keys.MIRROR_FRONT] = next.mirrorFrontCamera
             prefs[Keys.SAVE_RAW] = next.saveRawWhenSupported
-            prefs[Keys.AUTO_ENHANCE] = next.autoEnhanceEnabled
+            prefs[Keys.AUTO_ENHANCE] = next.autoEnhanceEnabled && next.autoEnhanceLevel != AutoEnhanceLevel.OFF
+            prefs[Keys.AUTO_ENHANCE_LEVEL] = next.autoEnhanceLevel.name
             prefs[Keys.PORTRAIT_RETOUCH] = next.portraitRetouchStrength
             prefs[Keys.DARK_MODE] = next.darkMode
             prefs[Keys.LANGUAGE] = next.languageCode

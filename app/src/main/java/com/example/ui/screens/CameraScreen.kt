@@ -99,8 +99,10 @@ import com.example.ui.components.FocusReticleOverlay
 import com.example.ui.components.GridLinesOverlay
 import com.example.ui.components.HistogramGlassOverlay
 import com.example.ui.components.HorizonLevelOverlay
+import com.example.camera.ImageEnhancer
 import com.example.ui.components.LandscapeVideoHud
 import com.example.ui.components.LiquidGlassProDrawer
+import com.example.ui.components.LiveBokehPreviewOverlay
 import com.example.ui.components.PortraitFramingGuideOverlay
 import com.example.ui.components.PortraitModeDeck
 import com.example.ui.components.QuickControlsWidgetSheet
@@ -252,6 +254,19 @@ fun CameraScreen(
                 factory = { previewView },
                 modifier = Modifier.fillMaxSize()
             )
+
+            // Real-time optical background bokeh preview (Portrait mode OR Blur Lens active in Photo/Pro)
+            val isBlurPreviewActive = (state.mode == CameraMode.PORTRAIT || state.lensBlurEnabled) &&
+                state.portraitApertureFStop < 15.5f &&
+                !state.mode.isVideo
+            if (isBlurPreviewActive) {
+                LiveBokehPreviewOverlay(
+                    previewView = previewView,
+                    blurStrength = ImageEnhancer.apertureToBlurStrength(state.portraitApertureFStop),
+                    focusXNorm = state.lastFocusNormX,
+                    focusYNorm = state.lastFocusNormY
+                )
+            }
 
             // Live style atmospheric tint
             if (styleOverlayTint != Color.Transparent) {
@@ -427,6 +442,8 @@ fun CameraScreen(
                             MiniModeBadge("NIGHT · ${if (state.capabilities.supportsNightExtension) "EXT" else "LOW-LIGHT"}")
                         } else if (state.mode == CameraMode.PORTRAIT) {
                             MiniModeBadge("PORTRAIT · ${String.format(java.util.Locale.US, "ƒ/%.1f", state.portraitApertureFStop)}")
+                        } else if (state.lensBlurEnabled && state.portraitApertureFStop < 15.5f && !state.mode.isVideo) {
+                            MiniModeBadge("BLUR LENS · ${String.format(java.util.Locale.US, "ƒ/%.1f", state.portraitApertureFStop)}")
                         } else if (state.mode == CameraMode.MACRO) {
                             MiniModeBadge("MACRO FOCUS")
                         }
@@ -456,7 +473,12 @@ fun CameraScreen(
                                 strokeWidth = 2.dp
                             )
                             Text(
-                                text = if (state.mode == CameraMode.PORTRAIT) "Processing Clean Portrait..." else "Enhancing Clean HD...",
+                                text = when {
+                                    state.mode == CameraMode.PORTRAIT -> "Processing Clean Portrait..."
+                                    state.lensBlurEnabled -> "Rendering Bokeh Blur HQ..."
+                                    state.settings.autoEnhanceLevel == com.example.data.AutoEnhanceLevel.ULTRA -> "Auto AI Ultra Cleaning..."
+                                    else -> "Enhancing Clean HD..."
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = LiquidGold
                             )
@@ -539,13 +561,35 @@ fun CameraScreen(
                         )
                     }
 
-                    // Zoom Pill Row (.5, 1x, 1.5x, 2, 4, 8 — matched to real hardware zoom range)
-                    ZoomControlPillRow(
-                        minZoom = state.capabilities.minZoom,
-                        maxZoom = state.capabilities.maxZoom,
-                        currentZoom = zoomRatio,
-                        onSelectZoom = viewModel::setZoomPreset
-                    )
+                    // Zoom Pill Row (.5, 1x, 1.5x, 2, 4, 8) + quick floating ƒ Blur Lens pill on right
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ZoomControlPillRow(
+                            minZoom = state.capabilities.minZoom,
+                            maxZoom = state.capabilities.maxZoom,
+                            currentZoom = zoomRatio,
+                            onSelectZoom = viewModel::setZoomPreset
+                        )
+                        if (!state.mode.isVideo && state.mode != CameraMode.PORTRAIT) {
+                            val blurActive = state.lensBlurEnabled && state.portraitApertureFStop < 15.5f
+                            GlassCircleButton(
+                                onClick = { viewModel.selectProControl(ActiveProControl.APERTURE) },
+                                visualSize = 38.dp,
+                                active = blurActive,
+                                fillColor = if (blurActive) Color(0x44FFD60A) else Color(0x66161618),
+                                contentDescription = "Open blur lens f-stop dial",
+                                testTag = "quick_blur_lens_button"
+                            ) {
+                                Text(
+                                    text = "ƒ",
+                                    style = ReadoutLargeStyle.copy(fontSize = 18.sp),
+                                    color = if (blurActive) LiquidGold else TitaniumWhite
+                                )
+                            }
+                        }
+                    }
 
                     // SHUTTER ROW (matches reference images 1 & 5)
                     Row(
@@ -555,20 +599,21 @@ fun CameraScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // Left: Gallery thumbnail (or Aperture 'f' glass circle when Pro Drawer is open)
+                        // Left: Aperture 'ƒ' Blur Lens glass circle (always accessible in Pro drawer OR Photo modes) + Gallery thumbnail
                         if (state.activeProControl != ActiveProControl.NONE) {
+                            val blurHighlighted = state.activeProControl == ActiveProControl.APERTURE || state.lensBlurEnabled
                             GlassCircleButton(
                                 onClick = { viewModel.selectProControl(ActiveProControl.APERTURE) },
                                 visualSize = 48.dp,
-                                active = state.activeProControl == ActiveProControl.APERTURE,
+                                active = blurHighlighted,
                                 fillColor = Color(0x883A3A3C),
-                                contentDescription = "Aperture control",
+                                contentDescription = "Optical blur lens aperture",
                                 testTag = "aperture_circle_button"
                             ) {
                                 Text(
                                     text = "ƒ",
                                     style = ReadoutLargeStyle.copy(fontSize = 22.sp),
-                                    color = if (state.activeProControl == ActiveProControl.APERTURE) LiquidGold else TitaniumWhite
+                                    color = if (blurHighlighted) LiquidGold else TitaniumWhite
                                 )
                             }
                         } else {
@@ -662,6 +707,8 @@ fun CameraScreen(
                             onSelectFocus = viewModel::setManualFocus,
                             onSelectExposure = viewModel::setExposureComp,
                             onSelectAperture = viewModel::selectApertureIndex,
+                            onSelectBlurAperture = viewModel::setPortraitAperture,
+                            onToggleLensBlur = viewModel::toggleLensBlur,
                             onSelectStyle = viewModel::selectPhotoStyle,
                             onImportXml = onImportXml,
                             onSelectLmcPreset = viewModel::selectLmcPreset

@@ -253,6 +253,15 @@ enum class PortraitLightingMode(
     HIGH_KEY_MONO("HI-KEY", "High-Key Mono")
 }
 
+enum class AutoEnhanceLevel(
+    val shortLabel: String,
+    val displayName: String
+) {
+    OFF("Off", "Off"),
+    CLEAN_HD("Clean HD", "Clean HD"),
+    ULTRA("Ultra AI", "Ultra AI Clean")
+}
+
 val PortraitApertureSteps: List<Float> = listOf(1.4f, 1.8f, 2.0f, 2.8f, 4.0f, 5.6f, 8.0f, 11.0f, 16.0f)
 
 data class CameraSettings(
@@ -270,6 +279,7 @@ data class CameraSettings(
     val mirrorFrontCamera: Boolean = true,
     val saveRawWhenSupported: Boolean = false,
     val autoEnhanceEnabled: Boolean = true,
+    val autoEnhanceLevel: AutoEnhanceLevel = AutoEnhanceLevel.CLEAN_HD,
     val portraitRetouchStrength: Float = 0.35f,
     val darkMode: Boolean = true,
     val languageCode: String = "en",

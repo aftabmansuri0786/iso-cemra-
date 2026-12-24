@@ -37,6 +37,7 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -211,6 +212,7 @@ class CameraEngine(
                 .setAspectRatioStrategy(
                     AspectRatioStrategy(aspectInt, AspectRatioStrategy.FALLBACK_RULE_AUTO)
                 )
+                .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
                 .build()
 
             val preview = Preview.Builder()
@@ -261,15 +263,26 @@ class CameraEngine(
                 )
             } else {
                 val imgCapBuilder = ImageCapture.Builder()
-                    .setCaptureMode(
-                        if (mode == CameraMode.NIGHT || mode == CameraMode.PRO) {
-                            ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-                        } else {
-                            ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                        }
-                    )
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                    .setJpegQuality(100)
                     .setResolutionSelector(resolutionSelector)
                     .setFlashMode(toCameraXFlash(flashMode))
+                // Request highest-quality hardware ISP noise reduction, edge sharpness & aberration correction
+                runCatching {
+                    val cam2Img = androidx.camera.camera2.interop.Camera2Interop.Extender(imgCapBuilder)
+                    cam2Img.setCaptureRequestOption(
+                        CaptureRequest.NOISE_REDUCTION_MODE,
+                        CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                    )
+                    cam2Img.setCaptureRequestOption(
+                        CaptureRequest.EDGE_MODE,
+                        CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                    )
+                    cam2Img.setCaptureRequestOption(
+                        CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                        CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+                    )
+                }
                 imageCapture = imgCapBuilder.build()
                 videoCapture = null
 

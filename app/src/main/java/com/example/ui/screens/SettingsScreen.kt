@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.data.AutoEnhanceLevel
 import com.example.data.CameraSettings
 import com.example.data.HardwareCapabilities
 import com.example.data.LmcXmlPreset
@@ -246,9 +247,21 @@ fun SettingsScreen(
 
             // COMPOSITION & CAPTURE
             SettingsGroup(title = "COMPOSITION & CONTROLS", fillColor = cardFill) {
-                ToggleRow("Auto Enhance (Clean HD)", settings.autoEnhanceEnabled, ink) { v ->
-                    onUpdateSettings { it.copy(autoEnhanceEnabled = v) }
-                }
+                SelectorRow(
+                    title = "Auto AI Enhance",
+                    options = AutoEnhanceLevel.entries.map { it.shortLabel },
+                    selected = if (!settings.autoEnhanceEnabled) AutoEnhanceLevel.OFF.shortLabel else settings.autoEnhanceLevel.shortLabel,
+                    onSelect = { lbl ->
+                        val level = AutoEnhanceLevel.entries.firstOrNull { it.shortLabel == lbl } ?: AutoEnhanceLevel.CLEAN_HD
+                        onUpdateSettings {
+                            it.copy(
+                                autoEnhanceEnabled = level != AutoEnhanceLevel.OFF,
+                                autoEnhanceLevel = level
+                            )
+                        }
+                    },
+                    ink = ink
+                )
                 RowDivider()
                 SelectorRow(
                     title = "Portrait Skin Cleanup",
@@ -344,7 +357,13 @@ fun SettingsScreen(
                 RowDivider()
                 CapabilityRow("Night Extension", if (capabilities.supportsNightExtension) "Hardware Ext" else "Max Quality", capabilities.supportsNightExtension, ink, inkSub)
                 RowDivider()
-                CapabilityRow("Portrait Bokeh Extension", if (capabilities.supportsBokehExtension) "Hardware Ext" else "Unavailable", capabilities.supportsBokehExtension, ink, inkSub)
+                CapabilityRow(
+                    title = "Optical Blur Lens / Bokeh",
+                    value = if (capabilities.supportsBokehExtension) "Hardware + Optical" else "Optical Engine",
+                    supported = true,
+                    ink = ink,
+                    inkSub = inkSub
+                )
             }
 
             Spacer(modifier = Modifier.height(20.dp))

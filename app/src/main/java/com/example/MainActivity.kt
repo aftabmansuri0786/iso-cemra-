@@ -174,6 +174,7 @@ class MainActivity : ComponentActivity() {
                                         mediaRepository = cameraViewModel.mediaRepository,
                                         adjustments = state.editAdjustments,
                                         lmcPresets = state.lmcPresets,
+                                        enhanceLevel = state.settings.autoEnhanceLevel,
                                         isSaving = state.isSavingEdit,
                                         onUpdateAdjustments = cameraViewModel::updateEditAdjustments,
                                         onSave = cameraViewModel::saveEditedPhoto,

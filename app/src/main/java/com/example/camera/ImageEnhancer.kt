@@ -8,8 +8,10 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
+import com.example.data.AutoEnhanceLevel
 import com.example.data.PortraitLightingMode
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -17,12 +19,13 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * Real Kotlin high-quality image enhancement & Portrait Mode processor:
- * - Adaptive histogram auto-levels & shadow/highlight recovery
- * - Fast edge-preserving noise reduction (cleans ISO grain while preserving crisp edges)
- * - Gentle Gray-World auto white balance cast neutralization
- * - Smart vibrance (skin-friendly) & unsharp mask micro-detail sharpening
- * - Full Portrait Mode optical depth-blur (f/1.4..f/16) centered on the subject focus point
+ * High-quality on-device Kotlin image enhancement & Optical Blur Lens processor:
+ * - YCbCr Chroma Noise Reduction (eliminates color speckles in shadows & skin)
+ * - Adaptive 1st..99th percentile auto-levels + shadow lift + highlight roll-off + S-curve
+ * - Gentle Gray-World auto white balance cast correction
+ * - Smart skin-safe vibrance & anti-halo micro-detail unsharp mask
+ * - Silky 3-pass separable optical bokeh depth-blur (f/1.4..f/16) with specular highlight pop
+ * - Live lightweight viewfinder blur frame generator
  * - All 6 Portrait Lighting styles (Natural, Studio, Contour, Stage, Stage Mono, High-Key Mono)
  */
 object ImageEnhancer {
@@ -35,96 +38,205 @@ object ImageEnhancer {
             fStop <= 1.4f -> 1.0f
             fStop >= 16f -> 0.0f
             else -> {
-                // Smooth logarithmic falloff like real lens depth-of-field
-                val t = (kotlin.math.ln(fStop.toDouble()) - kotlin.math.ln(1.4)) /
-                    (kotlin.math.ln(16.0) - kotlin.math.ln(1.4))
+                val t = (ln(fStop.toDouble()) - ln(1.4)) / (ln(16.0) - ln(1.4))
                 (1.0 - t).toFloat().coerceIn(0f, 1f)
             }
         }
     }
 
     /**
-     * Runs the complete high-quality enhancement pipeline on a bitmap and returns a new clean Bitmap.
+     * Generates a silky, tiny blurred bitmap for live real-time viewfinder bokeh overlay.
+     * Caller can mask out the sharp center subject so the camera preview runs at full frame rate.
+     */
+    fun createLiveBlurPreview(source: Bitmap, blurStrength: Float): Bitmap {
+        val clamped = blurStrength.coerceIn(0.15f, 1f)
+        val radius = (3 + (clamped * 7f).roundToInt()).coerceIn(3, 10)
+        val blurred = fastGaussianApproxBlur(source, radius = radius, passes = 2)
+        if (blurred !== source) {
+            source.recycle()
+        }
+        return blurred
+    }
+
+    /**
+     * Applies real optical background bokeh directly to a Bitmap (used by Photo Editor Depth Blur slider).
+     */
+    fun applyQuickBokeh(
+        source: Bitmap,
+        blurStrength: Float,
+        focusNormalizedX: Float = 0.5f,
+        focusNormalizedY: Float = 0.45f
+    ): Bitmap {
+        val strength = blurStrength.coerceIn(0f, 1f)
+        if (strength <= 0.04f) return source
+        return applyPortraitBokeh(
+            sharp = source,
+            blurStrength = strength,
+            focusXNorm = focusNormalizedX,
+            focusYNorm = focusNormalizedY
+        )
+    }
+
+    /**
+     * Runs the complete high-quality enhancement + blur lens + Portrait Lighting pipeline.
      */
     fun process(
         source: Bitmap,
         autoEnhance: Boolean,
-        isPortrait: Boolean,
-        portraitLighting: PortraitLightingMode,
-        apertureFStop: Float,
+        enhanceLevel: AutoEnhanceLevel = if (autoEnhance) AutoEnhanceLevel.CLEAN_HD else AutoEnhanceLevel.OFF,
+        isPortrait: Boolean = false,
+        applyBlurLens: Boolean = isPortrait,
+        portraitLighting: PortraitLightingMode = PortraitLightingMode.NATURAL,
+        apertureFStop: Float = 2.0f,
         retouchStrength: Float = 0.35f,
         focusNormalizedX: Float = 0.5f,
         focusNormalizedY: Float = 0.42f
     ): Bitmap {
-        val work = source.copy(Bitmap.Config.ARGB_8888, true) ?: return source
+        val effectiveEnhance = if (!autoEnhance) AutoEnhanceLevel.OFF else enhanceLevel
+        val work = source.copy(Bitmap.Config.ARGB_8888, true)
         val w = work.width
         val h = work.height
-        val pixels = IntArray(w * h)
+        val total = w * h
+        val pixels = IntArray(total)
         work.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        // 1. Auto Enhance: Real Histogram Stretch + Shadow/Highlight LUT + Auto WB + Vibrance + Clean Denoise
-        if (autoEnhance) {
-            applyAutoEnhanceInPlace(pixels, w, h)
+        val isUltra = effectiveEnhance == AutoEnhanceLevel.ULTRA
+        val doEnhance = effectiveEnhance != AutoEnhanceLevel.OFF
+
+        // 1. Chroma noise reduction FIRST so color blotches don't get amplified by contrast or sharpening
+        if ((doEnhance || isPortrait) && total <= 16_000_000) {
+            val chromaStrength = when {
+                isUltra -> 0.82f
+                doEnhance && isPortrait -> 0.68f
+                doEnhance -> 0.55f
+                else -> (retouchStrength * 0.6f).coerceIn(0f, 0.5f)
+            }
+            if (chromaStrength > 0.05f) {
+                applyChromaDenoiseInPlace(pixels, w, h, chromaStrength)
+            }
         }
 
-        // 2. Subtle Edge-Preserving Clean Denoise / Skin Retouch for super crisp portraits
+        // 2. Adaptive Dynamic Range Auto-Levels + Highlight Recovery + Shadow Lift + AWB + Smart Vibrance
+        if (doEnhance) {
+            applyAutoEnhanceInPlace(pixels, w, h, ultra = isUltra)
+        }
+
+        // 3. Edge-preserving bilateral-lite luma denoise (clean flat areas & skin, razor sharp edges)
         val cleanStrength = when {
-            isPortrait && autoEnhance -> max(0.32f, retouchStrength)
+            isUltra && isPortrait -> max(0.45f, retouchStrength)
+            isUltra -> 0.36f
+            isPortrait && doEnhance -> max(0.32f, retouchStrength)
             isPortrait -> retouchStrength
-            autoEnhance -> 0.24f
+            doEnhance -> 0.24f
             else -> 0f
         }
-        if (cleanStrength > 0.05f && w * h <= 8_500_000) {
+        if (cleanStrength > 0.05f && total <= 16_000_000) {
             applyEdgePreservingDenoiseInPlace(pixels, w, h, cleanStrength)
         }
 
-        // 3. Smart Unsharp Detail Sharpening (keeps eyes, hair, and texture razor sharp)
-        val sharpAmount = if (autoEnhance) 0.42f else if (isPortrait) 0.28f else 0f
-        if (sharpAmount > 0.05f && w * h <= 8_500_000) {
-            applyUnsharpMaskInPlace(pixels, w, h, sharpAmount)
+        // 4. Anti-halo micro-detail unsharp mask (keeps eyes, hair & textures crisp without artifacts)
+        val sharpAmount = when {
+            isUltra -> 0.52f
+            doEnhance -> 0.38f
+            isPortrait || applyBlurLens -> 0.24f
+            else -> 0f
+        }
+        if (sharpAmount > 0.05f && total <= 16_000_000) {
+            applyUnsharpMaskAntiHaloInPlace(pixels, w, h, sharpAmount)
         }
 
         work.setPixels(pixels, 0, w, 0, 0, w, h)
 
-        // 4. Portrait Depth Blur (Bokeh) centered on focus point (with smooth natural falloff)
-        val out = if (isPortrait) {
-            val blurStrength = apertureToBlurStrength(apertureFStop)
-            val withBokeh = if (blurStrength > 0.04f) {
-                applyPortraitBokeh(
-                    sharp = work,
-                    blurStrength = blurStrength,
-                    focusXNorm = focusNormalizedX,
-                    focusYNorm = focusNormalizedY
-                )
-            } else {
-                work
-            }
+        // 5. Creamy Optical Bokeh Depth Blur (Portrait mode OR Blur Lens active in Photo/Pro mode)
+        val blurStrength = if (applyBlurLens) apertureToBlurStrength(apertureFStop) else 0f
+        val withBokeh = if (blurStrength > 0.04f) {
+            applyPortraitBokeh(
+                sharp = work,
+                blurStrength = blurStrength,
+                focusXNorm = focusNormalizedX,
+                focusYNorm = focusNormalizedY
+            )
+        } else {
+            work
+        }
+
+        // 6. Portrait Lighting (only when in Portrait Mode)
+        val out = if (isPortrait && portraitLighting != PortraitLightingMode.NATURAL) {
             applyPortraitLighting(
                 bitmap = withBokeh,
                 lighting = portraitLighting,
                 focusXNorm = focusNormalizedX,
                 focusYNorm = focusNormalizedY
-            ).also { result ->
-                if (withBokeh !== work && withBokeh !== result) withBokeh.recycle()
-            }
+            )
         } else {
-            work
+            withBokeh
         }
 
+        if (withBokeh !== work && withBokeh !== out) withBokeh.recycle()
         if (out !== work) work.recycle()
         return out
     }
 
     /**
-     * Multi-step adaptive auto enhance:
-     * - Gray-World Auto White Balance (gentle 38% strength to remove harsh casts safely)
-     * - 2nd..98th percentile luminance auto-levels stretch
-     * - Adaptive shadow lift + highlight recovery tone curve LUT
-     * - Skin-safe smart vibrance boost
+     * Smooths chrominance (Cb/Cr color noise) using a fast box window while leaving sharp luminance
+     * edges untouched. Dramatically cleans night/indoor photos and portrait skin tones!
      */
-    private fun applyAutoEnhanceInPlace(pixels: IntArray, w: Int, h: Int) {
+    private fun applyChromaDenoiseInPlace(pixels: IntArray, w: Int, h: Int, strength: Float) {
         val total = w * h
-        val step = max(1, total / 24_000)
+        val blend = strength.coerceIn(0f, 0.88f)
+        val yArr = IntArray(total)
+        val uArr = IntArray(total)
+        val vArr = IntArray(total)
+
+        for (i in 0 until total) {
+            val c = pixels[i]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            yArr[i] = (77 * r + 150 * g + 29 * b) shr 8
+            uArr[i] = ((-43 * r - 85 * g + 128 * b) shr 8) + 128
+            vArr[i] = ((128 * r - 107 * g - 21 * b) shr 8) + 128
+        }
+
+        // Smooth Cb/Cr on a 2px-stepped 3x3 cross for speed + wide color-noise elimination
+        for (y in 2 until h - 2) {
+            val row = y * w
+            for (x in 2 until w - 2) {
+                val i = row + x
+                val cy = yArr[i]
+                // Only merge chroma from neighbors with similar luminance to prevent color bleeding across edges
+                var sumU = uArr[i] * 2
+                var sumV = vArr[i] * 2
+                var weight = 2
+                val offsets = intArrayOf(i - 2, i + 2, i - w * 2, i + w * 2, i - 1, i + 1, i - w, i + w)
+                for (ni in offsets) {
+                    if (abs(yArr[ni] - cy) < 34) {
+                        sumU += uArr[ni]
+                        sumV += vArr[ni]
+                        weight++
+                    }
+                }
+                val nu = (uArr[i] + ((sumU / weight) - uArr[i]) * blend).roundToInt() - 128
+                val nv = (vArr[i] + ((sumV / weight) - vArr[i]) * blend).roundToInt() - 128
+
+                val r = (cy + ((359 * nv) shr 8)).coerceIn(0, 255)
+                val g = (cy - ((88 * nu + 183 * nv) shr 8)).coerceIn(0, 255)
+                val b = (cy + ((454 * nu) shr 8)).coerceIn(0, 255)
+                pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+    }
+
+    /**
+     * Multi-stage adaptive Auto Enhance:
+     * - Gentle Gray-World AWB (eliminates harsh yellow/blue indoor casts safely)
+     * - 1%..99% percentile luminance stretch (crisp dynamic range without clipping)
+     * - Adaptive shadow lift + soft highlight roll-off + filmic S-curve LUT
+     * - Skin-safe smart vibrance
+     */
+    private fun applyAutoEnhanceInPlace(pixels: IntArray, w: Int, h: Int, ultra: Boolean) {
+        val total = w * h
+        val step = max(1, total / 32_000)
         val lumaHist = IntArray(256)
         var sumR = 0.0
         var sumG = 0.0
@@ -148,9 +260,8 @@ object ImageEnhancer {
 
         if (samples < 16) return
 
-        // Find 2% low and 98% high percentiles for clean dynamic range stretch
-        val lowTarget = (samples * 0.015f).toInt()
-        val highTarget = (samples * 0.985f).toInt()
+        val lowTarget = (samples * if (ultra) 0.018f else 0.012f).toInt()
+        val highTarget = (samples * if (ultra) 0.985f else 0.99f).toInt()
         var acc = 0
         var low = 0
         var high = 255
@@ -170,71 +281,70 @@ object ImageEnhancer {
             }
         }
 
-        // Prevent extreme clipping on dark night scenes
-        val safeLow = low.coerceIn(0, 46)
-        val safeHigh = high.coerceIn(195, 255)
-        val span = (safeHigh - safeLow).coerceAtLeast(120).toFloat()
+        val safeLow = low.coerceIn(0, if (ultra) 52 else 42)
+        val safeHigh = high.coerceIn(192, 255)
+        val span = (safeHigh - safeLow).coerceAtLeast(115).toFloat()
 
-        // Measure average brightness to adapt shadow lift
         val avgLuma = ((sumR * 0.299 + sumG * 0.587 + sumB * 0.114) / samples).toFloat()
-        val shadowLift = ((128f - avgLuma) / 280f).coerceIn(-0.08f, 0.26f)
+        val shadowLift = ((132f - avgLuma) / if (ultra) 235f else 285f).coerceIn(-0.08f, if (ultra) 0.34f else 0.24f)
+        val sMix = if (ultra) 0.34f else 0.24f
 
-        // Precompute crisp tone curve LUT (auto-levels + soft S-contrast + shadow lift + highlight roll-off)
         val lut = IntArray(256)
         for (v in 0..255) {
             var n = ((v - safeLow) / span).coerceIn(0f, 1f)
-            // Lift dark shadows smoothly
+            // Lift dark shadows smoothly while keeping true blacks anchored
             if (shadowLift > 0f) {
-                n = n.pow(1f - shadowLift * 0.75f)
+                n = n.pow(1f - shadowLift * 0.78f)
             }
-            // Gentle filmic S-curve for pop and clean blacks
+            // Soft highlight shoulder roll-off to protect bright skies & faces
+            if (n > 0.80f) {
+                val excess = (n - 0.80f) / 0.20f
+                n = 0.80f + 0.20f * (1f - (1f - excess).pow(1.25f))
+            }
+            // Filmic S-curve contrast pop
             val s = n * n * (3f - 2f * n)
-            n = (n * 0.72f + s * 0.28f).coerceIn(0f, 1f)
+            n = (n * (1f - sMix) + s * sMix).coerceIn(0f, 1f)
             lut[v] = (n * 255f).roundToInt().coerceIn(0, 255)
         }
 
-        // Gentle Gray-World AWB correction (clamped strictly to prevent weird tint shifts)
         val avgR = (sumR / samples).coerceAtLeast(1.0)
         val avgG = (sumG / samples).coerceAtLeast(1.0)
         val avgB = (sumB / samples).coerceAtLeast(1.0)
         val gray = (avgR + avgG + avgB) / 3.0
-        val gainR = (1.0 + ((gray / avgR) - 1.0) * 0.35).toFloat().coerceIn(0.90f, 1.12f)
-        val gainG = (1.0 + ((gray / avgG) - 1.0) * 0.35).toFloat().coerceIn(0.92f, 1.08f)
-        val gainB = (1.0 + ((gray / avgB) - 1.0) * 0.35).toFloat().coerceIn(0.90f, 1.14f)
+        val wbStrength = if (ultra) 0.42 else 0.32
+        val gainR = (1.0 + ((gray / avgR) - 1.0) * wbStrength).toFloat().coerceIn(0.90f, 1.12f)
+        val gainG = (1.0 + ((gray / avgG) - 1.0) * wbStrength).toFloat().coerceIn(0.93f, 1.08f)
+        val gainB = (1.0 + ((gray / avgB) - 1.0) * wbStrength).toFloat().coerceIn(0.90f, 1.14f)
+        val vibScale = if (ultra) 0.30f else 0.20f
 
         for (idx in 0 until total) {
             val c = pixels[idx]
-            val r0 = ((c shr 16) and 0xFF) * gainR
-            val g0 = ((c shr 8) and 0xFF) * gainG
-            val b0 = (c and 0xFF) * gainB
+            val r = lut[(((c shr 16) and 0xFF) * gainR).roundToInt().coerceIn(0, 255)].toFloat()
+            val g = lut[(((c shr 8) and 0xFF) * gainG).roundToInt().coerceIn(0, 255)].toFloat()
+            val b = lut[((c and 0xFF) * gainB).roundToInt().coerceIn(0, 255)].toFloat()
 
-            val r = lut[r0.roundToInt().coerceIn(0, 255)].toFloat()
-            val g = lut[g0.roundToInt().coerceIn(0, 255)].toFloat()
-            val b = lut[b0.roundToInt().coerceIn(0, 255)].toFloat()
-
-            // Smart vibrance: boosts muted pixels more than already vivid ones
+            // Smart vibrance boosts muted tones more than skin/already vivid hues
             val maxC = max(r, max(g, b))
             val minC = min(r, min(g, b))
             val sat = if (maxC > 1f) (maxC - minC) / maxC else 0f
-            val vibAmt = (1f - sat) * 0.22f
+            val vibAmt = (1f - sat) * vibScale
             val avg = (r + g + b) / 3f
 
             val rf = (r + (r - avg) * vibAmt).roundToInt().coerceIn(0, 255)
             val gf = (g + (g - avg) * vibAmt).roundToInt().coerceIn(0, 255)
             val bf = (b + (b - avg) * vibAmt).roundToInt().coerceIn(0, 255)
-
             pixels[idx] = (0xFF shl 24) or (rf shl 16) or (gf shl 8) or bf
         }
     }
 
     /**
-     * Fast edge-preserving bilateral-lite smoothing: removes sensor noise/grain in flat areas
-     * (skin, skies, walls) while locking sharp edges (eyes, hair, clothes).
+     * Fast edge-preserving bilateral-lite smoothing across 8 neighbors.
+     * Removes grain in flat areas (skin, skies, dark walls) while keeping eyes/hair razor sharp.
      */
     private fun applyEdgePreservingDenoiseInPlace(pixels: IntArray, w: Int, h: Int, strength: Float) {
-        val threshold = (18f + strength * 26f).roundToInt()
+        val threshold = (20f + strength * 30f).roundToInt()
         val copy = pixels.copyOf()
-        val blend = (strength * 0.72f).coerceIn(0f, 0.7f)
+        val blend = (strength * 0.72f).coerceIn(0f, 0.72f)
 
         for (y in 1 until h - 1) {
             val row = y * w
@@ -250,7 +360,7 @@ object ImageEnhancer {
                 var sumB = cb
                 var weightSum = 1
 
-                val nOffsets = intArrayOf(i - 1, i + 1, i - w, i + w)
+                val nOffsets = intArrayOf(i - 1, i + 1, i - w, i + w, i - w - 1, i + w + 1)
                 for (ni in nOffsets) {
                     val nc = copy[ni]
                     val nr = (nc shr 16) and 0xFF
@@ -278,10 +388,12 @@ object ImageEnhancer {
     }
 
     /**
-     * Gentle luminance-weighted unsharp mask for crisp high-resolution clarity without halos.
+     * Anti-halo luminance-aware unsharp mask: sharpens true fine edges while clamping overshoot
+     * so portraits, foliage, and text look clean DSLR-sharp without glowing halos.
      */
-    private fun applyUnsharpMaskInPlace(pixels: IntArray, w: Int, h: Int, amount: Float) {
+    private fun applyUnsharpMaskAntiHaloInPlace(pixels: IntArray, w: Int, h: Int, amount: Float) {
         val copy = pixels.copyOf()
+        val maxDelta = 28
         for (y in 1 until h - 1) {
             val row = y * w
             for (x in 1 until w - 1) {
@@ -305,10 +417,13 @@ object ImageEnhancer {
                 val db = cb - avgB
 
                 // Coring threshold ignores tiny flat noise while sharpening real detail
-                if (abs(dr) + abs(dg) + abs(db) > 10) {
-                    val outR = (cr + dr * amount).roundToInt().coerceIn(0, 255)
-                    val outG = (cg + dg * amount).roundToInt().coerceIn(0, 255)
-                    val outB = (cb + db * amount).roundToInt().coerceIn(0, 255)
+                if (abs(dr) + abs(dg) + abs(db) > 12) {
+                    val pushR = (dr * amount).roundToInt().coerceIn(-maxDelta, maxDelta)
+                    val pushG = (dg * amount).roundToInt().coerceIn(-maxDelta, maxDelta)
+                    val pushB = (db * amount).roundToInt().coerceIn(-maxDelta, maxDelta)
+                    val outR = (cr + pushR).coerceIn(0, 255)
+                    val outG = (cg + pushG).coerceIn(0, 255)
+                    val outB = (cb + pushB).coerceIn(0, 255)
                     pixels[i] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
                 }
             }
@@ -316,8 +431,8 @@ object ImageEnhancer {
     }
 
     /**
-     * Smooth optical bokeh depth blur centered at the user's focus subject.
-     * Uses fast multi-pass downsampled blur blended with an elliptical soft mask.
+     * Silky 3-pass optical bokeh depth blur centered at the user's focus subject.
+     * Boosts bright specular background lights slightly to emulate real f/1.4..f/2.8 aperture blades.
      */
     private fun applyPortraitBokeh(
         sharp: Bitmap,
@@ -327,17 +442,20 @@ object ImageEnhancer {
     ): Bitmap {
         val w = sharp.width
         val h = sharp.height
-        val scaleDiv = (4 + (blurStrength * 10f).roundToInt()).coerceIn(4, 14)
-        val bw = max(32, w / scaleDiv)
-        val bh = max(32, h / scaleDiv)
+        val scaleDiv = (4 + (blurStrength * 11f).roundToInt()).coerceIn(4, 15)
+        val bw = max(36, w / scaleDiv)
+        val bh = max(36, h / scaleDiv)
 
         val tiny = Bitmap.createScaledBitmap(sharp, bw, bh, true)
-        val blurredSmall = fastStackBlur(tiny, radius = (3 + (blurStrength * 6f).roundToInt()).coerceIn(2, 10))
+        val blurredSmall = fastGaussianApproxBlur(
+            src = tiny,
+            radius = (3 + (blurStrength * 7f).roundToInt()).coerceIn(3, 10),
+            passes = 3
+        )
         val blurredFull = Bitmap.createScaledBitmap(blurredSmall, w, h, true)
         if (tiny !== blurredSmall) tiny.recycle()
         if (blurredSmall !== blurredFull) blurredSmall.recycle()
 
-        // Blend sharp subject oval over creamy blurred background
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val sharpPx = IntArray(w * h)
         val blurPx = IntArray(w * h)
@@ -345,14 +463,15 @@ object ImageEnhancer {
         blurredFull.getPixels(blurPx, 0, w, 0, 0, w, h)
         blurredFull.recycle()
 
-        val cx = w * focusXNorm.coerceIn(0.2f, 0.8f)
-        val cy = h * focusYNorm.coerceIn(0.2f, 0.72f)
-        // Subject portrait ellipse slightly taller for head & shoulders
-        val rx = min(w, h) * (0.28f + (1f - blurStrength) * 0.14f)
-        val ry = rx * 1.48f
-        val inner = 0.62f
-        val outer = 1.42f
+        val cx = w * focusXNorm.coerceIn(0.18f, 0.82f)
+        val cy = h * focusYNorm.coerceIn(0.18f, 0.74f)
+        val rx = min(w, h) * (0.26f + (1f - blurStrength) * 0.16f)
+        val ry = rx * 1.46f
+        val inner = 0.58f
+        val outer = 1.38f
 
+        // Write blended pixels directly into sharpPx to avoid allocating a third full-res IntArray
+        val highlightPop = blurStrength > 0.45f
         for (y in 0 until h) {
             val dy = (y - cy) / ry
             val dy2 = dy * dy
@@ -362,24 +481,38 @@ object ImageEnhancer {
                 val dist = sqrt(dx * dx + dy2)
                 val mask = when {
                     dist <= inner -> 0f
-                    dist >= outer -> blurStrength.coerceIn(0f, 0.94f)
+                    dist >= outer -> blurStrength.coerceIn(0f, 0.96f)
                     else -> {
                         val t = (dist - inner) / (outer - inner)
-                        // Smooth cubic falloff
                         (t * t * (3f - 2f * t)) * blurStrength
                     }
                 }
-                val i = row + x
-                if (mask >= 0.98f) {
-                    sharpPx[i] = blurPx[i]
-                } else if (mask > 0.01f) {
-                    val s = sharpPx[i]
+                if (mask > 0.01f) {
+                    val i = row + x
                     val b = blurPx[i]
-                    val inv = 1f - mask
-                    val rr = (((s shr 16) and 0xFF) * inv + ((b shr 16) and 0xFF) * mask).roundToInt()
-                    val gg = (((s shr 8) and 0xFF) * inv + ((b shr 8) and 0xFF) * mask).roundToInt()
-                    val bb = ((s and 0xFF) * inv + (b and 0xFF) * mask).roundToInt()
-                    sharpPx[i] = (0xFF shl 24) or (rr shl 16) or (gg shl 8) or bb
+                    var br = (b shr 16) and 0xFF
+                    var bg = (b shr 8) and 0xFF
+                    var bb = b and 0xFF
+                    // Gentle dreamy bokeh highlight bloom on bright background points
+                    if (highlightPop) {
+                        val bl = (br + bg + bb) / 3
+                        if (bl > 205) {
+                            val boost = 1f + (mask * 0.09f)
+                            br = (br * boost).roundToInt().coerceAtMost(255)
+                            bg = (bg * boost).roundToInt().coerceAtMost(255)
+                            bb = (bb * boost).roundToInt().coerceAtMost(255)
+                        }
+                    }
+                    if (mask >= 0.98f) {
+                        sharpPx[i] = (0xFF shl 24) or (br shl 16) or (bg shl 8) or bb
+                    } else {
+                        val s = sharpPx[i]
+                        val inv = 1f - mask
+                        val rr = (((s shr 16) and 0xFF) * inv + br * mask).roundToInt().coerceIn(0, 255)
+                        val gg = (((s shr 8) and 0xFF) * inv + bg * mask).roundToInt().coerceIn(0, 255)
+                        val bbf = ((s and 0xFF) * inv + bb * mask).roundToInt().coerceIn(0, 255)
+                        sharpPx[i] = (0xFF shl 24) or (rr shl 16) or (gg shl 8) or bbf
+                    }
                 }
             }
         }
@@ -408,56 +541,68 @@ object ImageEnhancer {
         when (lighting) {
             PortraitLightingMode.NATURAL -> Unit
             PortraitLightingMode.STUDIO -> {
-                // Bright clean studio fill light + slight warm flattering skin tone
-                cm.set(floatArrayOf(
-                    1.08f, 0f, 0f, 0f, 10f,
-                    0f, 1.05f, 0f, 0f, 8f,
-                    0f, 0f, 1.03f, 0f, 6f,
-                    0f, 0f, 0f, 1f, 0f
-                ))
+                cm.set(
+                    floatArrayOf(
+                        1.08f, 0f, 0f, 0f, 10f,
+                        0f, 1.05f, 0f, 0f, 8f,
+                        0f, 0f, 1.03f, 0f, 6f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
             }
             PortraitLightingMode.CONTOUR -> {
-                // Sculpted dramatic contrast
                 val c = 1.24f
                 val t = (-0.5f * c + 0.5f) * 255f - 6f
-                cm.set(floatArrayOf(
-                    c, 0f, 0f, 0f, t + 4f,
-                    0f, c, 0f, 0f, t,
-                    0f, 0f, c, 0f, t - 4f,
-                    0f, 0f, 0f, 1f, 0f
-                ))
+                cm.set(
+                    floatArrayOf(
+                        c, 0f, 0f, 0f, t + 4f,
+                        0f, c, 0f, 0f, t,
+                        0f, 0f, c, 0f, t - 4f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
             }
             PortraitLightingMode.STAGE -> {
                 val c = 1.18f
                 val t = (-0.5f * c + 0.5f) * 255f + 4f
-                cm.set(floatArrayOf(
-                    c, 0f, 0f, 0f, t,
-                    0f, c, 0f, 0f, t,
-                    0f, 0f, c, 0f, t,
-                    0f, 0f, 0f, 1f, 0f
-                ))
+                cm.set(
+                    floatArrayOf(
+                        c, 0f, 0f, 0f, t,
+                        0f, c, 0f, 0f, t,
+                        0f, 0f, c, 0f, t,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
             }
             PortraitLightingMode.STAGE_MONO -> {
                 cm.setSaturation(0f)
                 val c = 1.32f
                 val t = (-0.5f * c + 0.5f) * 255f + 2f
-                cm.postConcat(ColorMatrix(floatArrayOf(
-                    c, 0f, 0f, 0f, t,
-                    0f, c, 0f, 0f, t,
-                    0f, 0f, c, 0f, t,
-                    0f, 0f, 0f, 1f, 0f
-                )))
+                cm.postConcat(
+                    ColorMatrix(
+                        floatArrayOf(
+                            c, 0f, 0f, 0f, t,
+                            0f, c, 0f, 0f, t,
+                            0f, 0f, c, 0f, t,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                )
             }
             PortraitLightingMode.HIGH_KEY_MONO -> {
                 cm.setSaturation(0f)
                 val c = 1.18f
                 val t = (-0.5f * c + 0.5f) * 255f + 26f
-                cm.postConcat(ColorMatrix(floatArrayOf(
-                    c, 0f, 0f, 0f, t,
-                    0f, c, 0f, 0f, t,
-                    0f, 0f, c, 0f, t,
-                    0f, 0f, 0f, 1f, 0f
-                )))
+                cm.postConcat(
+                    ColorMatrix(
+                        floatArrayOf(
+                            c, 0f, 0f, 0f, t,
+                            0f, c, 0f, 0f, t,
+                            0f, 0f, c, 0f, t,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                )
             }
         }
 
@@ -470,11 +615,10 @@ object ImageEnhancer {
 
         when (lighting) {
             PortraitLightingMode.STUDIO -> {
-                // Soft key-light glow on subject
                 val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     shader = RadialGradient(
                         cx, cy, radius * 0.85f,
-                        intArrayOf(Color.argb(36, 255, 248, 236), Color.TRANSPARENT),
+                        intArrayOf(Color.argb(38, 255, 248, 236), Color.TRANSPARENT),
                         floatArrayOf(0f, 1f),
                         Shader.TileMode.CLAMP
                     )
@@ -493,7 +637,6 @@ object ImageEnhancer {
                 canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
             }
             PortraitLightingMode.STAGE, PortraitLightingMode.STAGE_MONO -> {
-                // Dramatic studio black spotlight background
                 val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     shader = RadialGradient(
                         cx, cy, radius * 0.78f,
@@ -505,7 +648,6 @@ object ImageEnhancer {
                 canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
             }
             PortraitLightingMode.HIGH_KEY_MONO -> {
-                // Clean airy white studio backdrop fade
                 val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     shader = RadialGradient(
                         cx, cy, radius * 0.85f,
@@ -522,9 +664,9 @@ object ImageEnhancer {
     }
 
     /**
-     * Fast two-pass separable box blur approximation for silky creamy bokeh.
+     * Fast multi-pass separable box blur (3 passes approximate a smooth Gaussian curve for silky bokeh).
      */
-    private fun fastStackBlur(src: Bitmap, radius: Int): Bitmap {
+    private fun fastGaussianApproxBlur(src: Bitmap, radius: Int, passes: Int = 3): Bitmap {
         val w = src.width
         val h = src.height
         val pix = IntArray(w * h)
@@ -533,8 +675,7 @@ object ImageEnhancer {
         val r = radius.coerceIn(1, 16)
         val div = r * 2 + 1
 
-        repeat(2) {
-            // Horizontal pass
+        repeat(passes.coerceIn(1, 4)) {
             for (y in 0 until h) {
                 var sumR = 0
                 var sumG = 0
@@ -548,16 +689,13 @@ object ImageEnhancer {
                 }
                 for (x in 0 until w) {
                     tmp[row + x] = (0xFF shl 24) or ((sumR / div) shl 16) or ((sumG / div) shl 8) or (sumB / div)
-                    val outIdx = (x - r).coerceIn(0, w - 1)
-                    val inIdx = (x + r + 1).coerceIn(0, w - 1)
-                    val cOut = pix[row + outIdx]
-                    val cIn = pix[row + inIdx]
+                    val cOut = pix[row + (x - r).coerceIn(0, w - 1)]
+                    val cIn = pix[row + (x + r + 1).coerceIn(0, w - 1)]
                     sumR += ((cIn shr 16) and 0xFF) - ((cOut shr 16) and 0xFF)
                     sumG += ((cIn shr 8) and 0xFF) - ((cOut shr 8) and 0xFF)
                     sumB += (cIn and 0xFF) - (cOut and 0xFF)
                 }
             }
-            // Vertical pass
             for (x in 0 until w) {
                 var sumR = 0
                 var sumG = 0
@@ -570,10 +708,8 @@ object ImageEnhancer {
                 }
                 for (y in 0 until h) {
                     pix[y * w + x] = (0xFF shl 24) or ((sumR / div) shl 16) or ((sumG / div) shl 8) or (sumB / div)
-                    val outY = (y - r).coerceIn(0, h - 1)
-                    val inY = (y + r + 1).coerceIn(0, h - 1)
-                    val cOut = tmp[outY * w + x]
-                    val cIn = tmp[inY * w + x]
+                    val cOut = tmp[(y - r).coerceIn(0, h - 1) * w + x]
+                    val cIn = tmp[(y + r + 1).coerceIn(0, h - 1) * w + x]
                     sumR += ((cIn shr 16) and 0xFF) - ((cOut shr 16) and 0xFF)
                     sumG += ((cIn shr 8) and 0xFF) - ((cOut shr 8) and 0xFF)
                     sumB += (cIn and 0xFF) - (cOut and 0xFF)
