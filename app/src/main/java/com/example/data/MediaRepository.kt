@@ -291,7 +291,7 @@ class MediaRepository(private val context: Context) {
             if (!needsProcessing) return@withContext
             runCatching {
                 val exifTags = readExifTags(uri)
-                val original = decodeOrientedBitmap(uri, maxDimension = 4096) ?: return@withContext
+                val original = decodeOrientedBitmap(uri, maxDimension = 6144) ?: return@withContext
                 val enhanced = if (doEnhance || isPortrait || (applyBlurLens && portraitApertureFStop < 15.5f)) {
                     com.example.camera.ImageEnhancer.process(
                         source = original,
@@ -326,7 +326,7 @@ class MediaRepository(private val context: Context) {
                 val outH = finalBmp.height
                 withContext(Dispatchers.IO) {
                     context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                        finalBmp.compress(Bitmap.CompressFormat.JPEG, 98, out)
+                        finalBmp.compress(Bitmap.CompressFormat.JPEG, 100, out)
                     }
                     writeExifTags(uri, exifTags, outW, outH)
                 }
@@ -407,18 +407,21 @@ class MediaRepository(private val context: Context) {
             Bitmap.createBitmap(cropped, 0, 0, cropped.width, cropped.height, transformMatrix, true)
         }
 
-        // 3. Apply color matrix (style + exact LMC XML or manual brightness/contrast/saturation/warmth/tint/highlights/shadows)
+        // 3. Apply non-clipping filmic LMC XML preset OR style/manual ColorMatrix on pixel strips
         val output = if (transformed !== source && transformed.isMutable && transformed.config == Bitmap.Config.ARGB_8888) {
             transformed
         } else {
             transformed.copy(Bitmap.Config.ARGB_8888, true)
         }
-        val combined = ColorMatrix(adjustments.style.toColorMatrixArray())
 
         if (lmcPreset != null) {
-            // Apply the exact parsed LMC RGB/gamma/dehaze/contrast/saturation/warmth/tint matrix!
-            combined.postConcat(ColorMatrix(lmcPreset.toColorMatrixArray()))
+            // Apply optional PhotoStyle tint first, then true non-clipping filmic LMC curve + RGB gains + saturation
+            if (adjustments.style != PhotoStyle.STANDARD) {
+                applyColorMatrixInPlace(output, adjustments.style.toColorMatrixArray())
+            }
+            lmcPreset.applyFilmicPresetInPlace(output)
         } else {
+            val combined = ColorMatrix(adjustments.style.toColorMatrixArray())
             // Saturation
             if (adjustments.saturation != 0f) {
                 val sat = ColorMatrix().apply { setSaturation((1f + adjustments.saturation).coerceIn(0f, 2.2f)) }
@@ -442,16 +445,14 @@ class MediaRepository(private val context: Context) {
                     )
                 )
             )
+            applyColorMatrixInPlace(output, combined.array)
         }
-
-        // Apply exact 4x5 ColorMatrix directly on pixel strips (deterministic across all GPUs, software bitmaps & Robolectric)
-        applyColorMatrixInPlace(output, combined.array)
         val canvas = Canvas(output)
 
-        // 4. Optional crisp sharpness boost (supports full 12MP–16MP captures!)
+        // 4. Optional crisp sharpness boost (supports full 12.5MP–25MP native sensor captures!)
         val effectiveSharp = maxOf(adjustments.sharpness, lmcPreset?.sharpness ?: 0f)
-        if (effectiveSharp > 0.04f && output.width * output.height <= 16_000_000) {
-            applyFastSharpen(output, effectiveSharp * 0.52f)
+        if (effectiveSharp > 0.04f && output.width * output.height <= 25_000_000) {
+            applyFastSharpen(output, effectiveSharp * 0.62f)
         }
 
         // 5. Real creamy optical background bokeh blur for Depth Blur slider
@@ -592,7 +593,7 @@ class MediaRepository(private val context: Context) {
         withContext(Dispatchers.Default) {
             runCatching {
                 val exifTags = readExifTags(sourceUri)
-                val src = decodeOrientedBitmap(sourceUri, maxDimension = 4096) ?: return@withContext null
+                val src = decodeOrientedBitmap(sourceUri, maxDimension = 6144) ?: return@withContext null
                 val base = if (applyAutoEnhance) {
                     com.example.camera.ImageEnhancer.process(
                         source = src,
@@ -614,7 +615,7 @@ class MediaRepository(private val context: Context) {
                     val target = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                         ?: throw IOException("Failed to create MediaStore output URI")
                     context.contentResolver.openOutputStream(target)?.use { out ->
-                        edited.compress(Bitmap.CompressFormat.JPEG, 98, out)
+                        edited.compress(Bitmap.CompressFormat.JPEG, 100, out)
                     }
                     writeExifTags(target, exifTags, outW, outH)
                     target

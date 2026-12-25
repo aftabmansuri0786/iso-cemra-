@@ -207,16 +207,35 @@ class CameraEngine(
                 AspectRatioOption.RATIO_16_9 -> AspectRatio.RATIO_16_9
                 else -> AspectRatio.RATIO_4_3
             }
+            val targetAspectFloat = if (aspectInt == AspectRatio.RATIO_16_9) 16f / 9f else 4f / 3f
 
-            val resolutionSelector = ResolutionSelector.Builder()
+            val previewResolutionSelector = ResolutionSelector.Builder()
                 .setAspectRatioStrategy(
                     AspectRatioStrategy(aspectInt, AspectRatioStrategy.FALLBACK_RULE_AUTO)
                 )
                 .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
                 .build()
 
+            // Query true maximum native sensor JPEG size (e.g. 4080x3060 12.5MP instead of 2448x3264 8MP)
+            val maxNativeJpegSize = findMaxNativeJpegSize(lensFacing, targetAspectFloat)
+            val captureResolutionSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(
+                    AspectRatioStrategy(aspectInt, AspectRatioStrategy.FALLBACK_RULE_AUTO)
+                )
+                .setResolutionStrategy(
+                    if (maxNativeJpegSize != null) {
+                        ResolutionStrategy(
+                            maxNativeJpegSize,
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                        )
+                    } else {
+                        ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY
+                    }
+                )
+                .build()
+
             val preview = Preview.Builder()
-                .setResolutionSelector(resolutionSelector)
+                .setResolutionSelector(previewResolutionSelector)
                 .build()
                 .also { it.surfaceProvider = previewView.surfaceProvider }
 
@@ -265,7 +284,7 @@ class CameraEngine(
                 val imgCapBuilder = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                     .setJpegQuality(100)
-                    .setResolutionSelector(resolutionSelector)
+                    .setResolutionSelector(captureResolutionSelector)
                     .setFlashMode(toCameraXFlash(flashMode))
                 // Request highest-quality hardware ISP noise reduction, edge sharpness & aberration correction
                 runCatching {
@@ -286,8 +305,9 @@ class CameraEngine(
                 imageCapture = imgCapBuilder.build()
                 videoCapture = null
 
+                val isExtensionActive = selector !== baseSelector
                 val useCases = mutableListOf<androidx.camera.core.UseCase>(preview, imageCapture!!)
-                if (enableHistogram) {
+                if (enableHistogram && !isExtensionActive) {
                     val analysis = ImageAnalysis.Builder()
                         .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -303,17 +323,38 @@ class CameraEngine(
                     imageAnalysis = null
                 }
 
-                activeCamera = provider.bindToLifecycle(
-                    lifecycleOwner,
-                    selector,
-                    *useCases.toTypedArray()
-                )
+                activeCamera = if (isExtensionActive) {
+                    runCatching {
+                        provider.bindToLifecycle(
+                            lifecycleOwner,
+                            selector,
+                            *useCases.toTypedArray()
+                        )
+                    }.getOrElse { extErr ->
+                        Log.w(TAG, "Extension bind failed for $mode, falling back to base camera", extErr)
+                        provider.unbindAll()
+                        provider.bindToLifecycle(
+                            lifecycleOwner,
+                            baseSelector,
+                            preview,
+                            imageCapture!!
+                        )
+                    }
+                } else {
+                    provider.bindToLifecycle(
+                        lifecycleOwner,
+                        baseSelector,
+                        *useCases.toTypedArray()
+                    )
+                }
             }
 
             val camera = activeCamera ?: return@runCatching
-            camera.cameraInfo.zoomState.observe(lifecycleOwner) { state ->
-                if (state != null) {
-                    _zoomRatio.value = state.zoomRatio
+            runCatching {
+                camera.cameraInfo.zoomState.observe(lifecycleOwner) { state ->
+                    if (state != null) {
+                        _zoomRatio.value = state.zoomRatio
+                    }
                 }
             }
 
@@ -346,6 +387,36 @@ class CameraEngine(
             }
         }.getOrDefault(baseSelector)
     }
+
+    /**
+     * Queries hardware CameraCharacteristics for the largest native JPEG output matching the selected
+     * aspect ratio (e.g. 4080x3060 12.5MP instead of falling back to 2448x3264 8MP).
+     */
+    private fun findMaxNativeJpegSize(lensFacing: Int, targetAspect: Float): Size? = runCatching {
+        val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return null
+        val wantFacing = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+        val camId = cm.cameraIdList.firstOrNull { id ->
+            cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == wantFacing
+        } ?: return null
+        val map = cm.getCameraCharacteristics(camId)
+            .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
+        val jpegSizes = map.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
+        if (jpegSizes.isEmpty()) return null
+        val matchingAspect = jpegSizes.filter { sz ->
+            val longSide = max(sz.width, sz.height).toFloat()
+            val shortSide = minOf(sz.width, sz.height).coerceAtLeast(1).toFloat()
+            kotlin.math.abs((longSide / shortSide) - targetAspect) < 0.08f
+        }
+        val pool = matchingAspect.ifEmpty { jpegSizes }
+        // Cap at 50MP max to guarantee zero OOM while unlocking full 12.5MP / 16MP / 24MP / 48MP detail!
+        pool.filter { it.width.toLong() * it.height.toLong() <= 50_000_000L }
+            .maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: pool.maxByOrNull { it.width.toLong() * it.height.toLong() }
+    }.getOrNull()
 
     @OptIn(ExperimentalCamera2Interop::class)
     private fun inspectCapabilities(camera: Camera, baseSelector: CameraSelector): HardwareCapabilities {

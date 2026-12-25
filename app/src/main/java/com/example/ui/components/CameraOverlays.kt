@@ -1639,17 +1639,24 @@ fun LiveBokehPreviewOverlay(
 
     LaunchedEffect(previewView, (clampedBlur * 10f).roundToInt()) {
         while (isActive) {
-            val snap = if (previewView.width > 0 && previewView.height > 0) {
-                grabTinyPreviewFrame(previewView, 96, 128)
-            } else null
+            val snap = runCatching {
+                if (previewView.isAttachedToWindow && previewView.width > 0 && previewView.height > 0) {
+                    grabTinyPreviewFrame(previewView, 96, 128)
+                } else null
+            }.getOrNull()
 
-            if (snap != null) {
+            if (snap != null && !snap.isRecycled) {
                 val processed = withContext(Dispatchers.Default) {
                     runCatching {
-                        com.example.camera.ImageEnhancer.createLiveBlurPreview(snap, clampedBlur)
-                    }.getOrNull()
+                        val out = com.example.camera.ImageEnhancer.createLiveBlurPreview(snap, clampedBlur)
+                        if (out !== snap && !snap.isRecycled) snap.recycle()
+                        out
+                    }.getOrElse {
+                        if (!snap.isRecycled) snap.recycle()
+                        null
+                    }
                 }
-                if (processed != null) {
+                if (processed != null && !processed.isRecycled && isActive) {
                     blurredFrame = processed
                 }
             }
@@ -1695,13 +1702,23 @@ fun LiveBokehPreviewOverlay(
 private fun grabTinyPreviewFrame(previewView: PreviewView, w: Int = 96, h: Int = 128): Bitmap? {
     for (i in 0 until previewView.childCount) {
         val child = previewView.getChildAt(i)
-        if (child is android.view.TextureView && child.isAvailable) {
-            return runCatching { child.getBitmap(w, h) }.getOrNull()
+        if (child is android.view.TextureView && child.isAvailable && child.width > 0 && child.height > 0) {
+            val bmp = runCatching { child.getBitmap(w, h) }.getOrNull() ?: continue
+            if (!bmp.isRecycled && bmp.width > 0 && bmp.height > 0) return bmp
         }
     }
-    return runCatching { previewView.bitmap }.getOrNull()?.let { full ->
-        val tiny = Bitmap.createScaledBitmap(full, w, h, true)
-        if (tiny !== full) full.recycle()
+    val full = runCatching { previewView.bitmap }.getOrNull() ?: return null
+    if (full.isRecycled || full.width <= 0 || full.height <= 0) return null
+    return runCatching {
+        val soft = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+            full.config == Bitmap.Config.HARDWARE
+        ) {
+            full.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+        } else {
+            full
+        }
+        val tiny = Bitmap.createScaledBitmap(soft, w, h, true)
+        if (soft !== full && soft !== tiny && !soft.isRecycled) soft.recycle()
         tiny
-    }
+    }.getOrNull()
 }

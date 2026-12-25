@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.net.Uri
@@ -15,6 +16,9 @@ import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
@@ -104,6 +108,98 @@ data class LmcXmlPreset(
             )
         )
         return cm.array
+    }
+
+    /**
+     * Applies the LMC XML preset with a true non-clipping filmic tone-curve LUT
+     * (real power gamma, masked shadow-only lift, highlight protection shoulder, dehaze/contrast)
+     * plus RGB channel gains, warmth/tint, and smart saturation — eliminating sky blowouts!
+     */
+    fun applyFilmicPresetInPlace(bitmap: Bitmap) {
+        if (bitmap.isRecycled || !bitmap.isMutable || !hasVisualChange) return
+        val w = bitmap.width
+        val h = bitmap.height
+        val invGamma = (1f / gamma.coerceIn(0.65f, 1.55f)).coerceIn(0.62f, 1.55f)
+        val effContrast = (contrast + dehaze * 0.25f).coerceIn(-0.85f, 0.85f)
+        val sMix = (0.12f + effContrast * 0.42f).coerceIn(0f, 0.52f)
+        val brightShift = brightness.coerceIn(-0.55f, 0.55f) * 0.22f
+        val shadowAmt = shadows.coerceIn(-0.6f, 0.85f) * 0.48f
+        val highAmt = highlights.coerceIn(-0.85f, 0.5f) * 0.42f
+
+        val lut = IntArray(256)
+        for (v in 0..255) {
+            var n = (v / 255f).coerceIn(0f, 1f)
+            // True mathematical gamma curve (never clips skies like linear offsets!)
+            n = n.pow(invGamma)
+            // Masked shadow-only lift/deepen (leaves bright skies untouched)
+            val shadowMask = (1f - n).pow(2.2f)
+            n = (n + shadowMask * n.pow(0.7f) * shadowAmt).coerceIn(0f, 1f)
+            // Smooth highlight shoulder recovery/adjustment
+            if (n > 0.56f) {
+                val t = (n - 0.56f) / 0.44f
+                n = (n + t * t * highAmt).coerceIn(0f, 1f)
+            }
+            // Gentle EV shift with soft roll-off near white
+            if (brightShift > 0f) {
+                n = (n + brightShift * (1f - n * 0.65f)).coerceIn(0f, 1f)
+            } else if (brightShift < 0f) {
+                n = (n + brightShift * (0.4f + 0.6f * n)).coerceIn(0f, 1f)
+            }
+            // Non-clipping S-curve contrast anchored at midtones
+            if (sMix > 0.01f) {
+                val s = n * n * (3f - 2f * n)
+                n = (n * (1f - sMix) + s * sMix).coerceIn(0f, 1f)
+            } else if (effContrast < -0.02f) {
+                val flatten = (-effContrast * 0.45f).coerceIn(0f, 0.4f)
+                n = (n * (1f - flatten) + 0.5f * flatten).coerceIn(0f, 1f)
+            }
+            lut[v] = (n * 255f).roundToInt().coerceIn(0, 255)
+        }
+
+        val rGain = (redGain * (1f + temperature * 0.18f)).coerceIn(0.65f, 1.45f)
+        val gGain = (greenGain * (1f - tint * 0.12f)).coerceIn(0.65f, 1.40f)
+        val bGain = (blueGain * (1f - temperature * 0.18f + tint * 0.10f)).coerceIn(0.65f, 1.45f)
+        val satScale = (1f + saturation * 0.95f).coerceIn(0f, 2.0f)
+
+        val stripRows = min(64, h)
+        val buffer = IntArray(w * stripRows)
+        var y = 0
+        while (y < h) {
+            val rows = min(stripRows, h - y)
+            bitmap.getPixels(buffer, 0, w, 0, y, w, rows)
+            val count = w * rows
+            for (i in 0 until count) {
+                val p = buffer[i]
+                val a = (p ushr 24) and 0xFF
+                var r = lut[((p ushr 16) and 0xFF)].toFloat()
+                var g = lut[((p ushr 8) and 0xFF)].toFloat()
+                var b = lut[(p and 0xFF)].toFloat()
+
+                // Apply RGB channel gains gently with highlight protection near 255
+                r = (r * rGain).coerceIn(0f, 255f)
+                g = (g * gGain).coerceIn(0f, 255f)
+                b = (b * bGain).coerceIn(0f, 255f)
+
+                if (abs(satScale - 1f) > 0.01f) {
+                    val lum = 0.299f * r + 0.587f * g + 0.114f * b
+                    // Mild highlight-safe saturation preserves clean blue sky & skin tones
+                    val maxC = max(r, max(g, b))
+                    val minC = min(r, min(g, b))
+                    val curSat = if (maxC > 1f) (maxC - minC) / maxC else 0f
+                    val effSat = 1f + (satScale - 1f) * (1f - curSat * 0.35f)
+                    r = (lum + (r - lum) * effSat).coerceIn(0f, 255f)
+                    g = (lum + (g - lum) * effSat).coerceIn(0f, 255f)
+                    b = (lum + (b - lum) * effSat).coerceIn(0f, 255f)
+                }
+
+                buffer[i] = (a shl 24) or
+                    (r.roundToInt().coerceIn(0, 255) shl 16) or
+                    (g.roundToInt().coerceIn(0, 255) shl 8) or
+                    b.roundToInt().coerceIn(0, 255)
+            }
+            bitmap.setPixels(buffer, 0, w, 0, y, w, rows)
+            y += rows
+        }
     }
 
     fun previewOverlayColorArgb(): Int {
@@ -405,10 +501,12 @@ object LmcXmlParser {
                         k.endsWith("_sat") ||
                         k.contains("sat_key") ||
                         k.contains("color_sat") ||
+                        k.contains("c_sat") ||
                         k.contains("lib_vib") ||
                         k.contains("vibrance") ||
                         k.contains("chroma_sat") ||
-                        k.contains("pref_sat")
+                        k.contains("pref_sat") ||
+                        k.contains("libpatch_sat")
                     ) -> {
                     num?.let {
                         totalRecognizedKeys++
@@ -426,7 +524,10 @@ object LmcXmlParser {
                 }
 
                 // Dehaze / Black Level (must check before generic contrast)
-                !isSecondaryLens && !isToggleFlag && (k.contains("dehaze") || k.contains("black_level") || k.contains("blackpoint")) -> {
+                !isSecondaryLens && !isToggleFlag && (
+                    k.contains("dehaze") || k.contains("black_level") ||
+                        k.contains("blackpoint") || k.contains("libpatch_dehaze")
+                    ) -> {
                     num?.let {
                         totalRecognizedKeys++
                         if (!isLmcDefaultOffset(it) && it != -1f) {
@@ -449,8 +550,11 @@ object LmcXmlParser {
                 !isSecondaryLens && !isToggleFlag && (
                     k.contains("contrast") ||
                         k.contains("lib_con_") ||
+                        k.contains("lib_con1") ||
+                        k.contains("lib_con2") ||
                         k.contains("micro_con") ||
-                        k.contains("tone_contrast")
+                        k.contains("tone_contrast") ||
+                        k.contains("libpatch_con")
                     ) && !k.contains("auto_contrast") -> {
                     num?.let {
                         totalRecognizedKeys++
@@ -476,8 +580,10 @@ object LmcXmlParser {
                         k.contains("lib_sharp") ||
                         k.contains("_sharp_") ||
                         k.endsWith("_sharp") ||
+                        k.contains("sharp_depth") ||
                         k.contains("clarity") ||
-                        k.contains("luma_sharp")
+                        k.contains("luma_sharp") ||
+                        k.contains("libpatch_sharp")
                     ) -> {
                     num?.let {
                         totalRecognizedKeys++

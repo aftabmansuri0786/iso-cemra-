@@ -82,7 +82,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.example.camera.ImageEnhancer
 import com.example.data.AutoEnhanceLevel
@@ -119,6 +118,7 @@ import kotlin.math.sin
 fun IphonePortraitLayout(
     state: CameraUiState,
     previewView: PreviewView,
+    previewContent: @Composable () -> Unit,
     zoomRatio: Float,
     animFlashAlpha: Float,
     styleOverlayTint: Color,
@@ -262,16 +262,20 @@ fun IphonePortraitLayout(
         }
 
         // 2. CENTER FRAMED 3:4 PORTRAIT VIEWFINDER (exact iPhone layout on pure black)
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
             contentAlignment = Alignment.Center
         ) {
+            val safeMaxW = maxWidth.coerceAtLeast(1.dp)
+            val safeMaxH = maxHeight.coerceAtLeast(1.dp)
+            val fitWidth = minOf(safeMaxW, safeMaxH * 3f / 4f)
+            val fitHeight = fitWidth * 4f / 3f
+
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(3f / 4f)
+                    .size(width = fitWidth, height = fitHeight)
                     .clip(RoundedCornerShape(2.dp))
                     .background(Color(0xFF0A0A0B))
                     .pointerInput(zoomRatio) {
@@ -288,11 +292,8 @@ fun IphonePortraitLayout(
                         )
                     }
             ) {
-                // Live Camera Preview
-                AndroidView(
-                    factory = { previewView },
-                    modifier = Modifier.fillMaxSize()
-                )
+                // Shared single Live Camera Preview (prevents "child already has a parent" crash)
+                previewContent()
 
                 // Live Real-Time Optical Bokeh Blur Preview
                 if (state.portraitApertureFStop < 15.5f) {

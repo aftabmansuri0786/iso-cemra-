@@ -20,9 +20,105 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import kotlin.math.abs
 
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.viewinterop.AndroidView
+import android.view.ViewGroup
+import com.example.data.CameraMode
+import com.example.ui.components.IphonePortraitLayout
+import com.example.viewmodel.CameraUiState
+import org.junit.Rule
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class CameraProLogicTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Test
+    fun `switching between photo and portrait with shared previewView never crashes and renders controls`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val modeState = mutableStateOf(CameraMode.PHOTO)
+        val uiState = mutableStateOf(CameraUiState(mode = CameraMode.PORTRAIT))
+
+        composeRule.setContent {
+            val previewView = remember { PreviewView(context) }
+            val previewContent = remember(previewView) {
+                movableContentOf {
+                    AndroidView(
+                        factory = {
+                            (previewView.parent as? ViewGroup)?.removeView(previewView)
+                            previewView
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+            val mode by modeState
+            val state by uiState
+            if (mode == CameraMode.PORTRAIT) {
+                IphonePortraitLayout(
+                    state = state,
+                    previewView = previewView,
+                    previewContent = previewContent,
+                    zoomRatio = 1f,
+                    animFlashAlpha = 0f,
+                    styleOverlayTint = ComposeColor.Transparent,
+                    onCycleFlash = {},
+                    onToggleAutoEnhance = {},
+                    onToggleGrid = {},
+                    onImportXml = {},
+                    onOpenSettings = {},
+                    onSelectLighting = { lm -> uiState.value = state.copy(portraitLighting = lm) },
+                    onSelectAperture = { f -> uiState.value = state.copy(portraitApertureFStop = f) },
+                    onSelectRetouch = {},
+                    onSetZoom = {},
+                    onTapToFocus = { _, _, _ -> },
+                    onSelectMode = { m -> modeState.value = m },
+                    onOpenGallery = {},
+                    onShutter = {},
+                    onSwitchCamera = {},
+                    modeCarouselContent = {}
+                )
+            } else {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    previewContent()
+                }
+            }
+        }
+
+        // Simulate Photo -> Portrait -> Depth Slider -> Chevron Tray -> Photo -> Portrait cycles
+        composeRule.runOnIdle { modeState.value = CameraMode.PORTRAIT }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("portrait_depth_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("portrait_chevron_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("portrait_zoom_circle").performClick()
+        composeRule.waitForIdle()
+        // Close chevron tray so lighting wheel is shown & click lighting mode
+        composeRule.onNodeWithTag("portrait_chevron_button").performClick()
+        composeRule.waitForIdle()
+        // Switch back to Photo and return to Portrait again
+        composeRule.runOnIdle { modeState.value = CameraMode.PHOTO }
+        composeRule.waitForIdle()
+        composeRule.runOnIdle { modeState.value = CameraMode.PORTRAIT }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("portrait_flash_button").performClick()
+        composeRule.waitForIdle()
+    }
 
     @Test
     fun `lmc xml parser ignores default sentinels handles bom and parses real color grading`() {
@@ -187,6 +283,46 @@ class CameraProLogicTest {
 
         enhanced.recycle()
         bokeh.recycle()
+        src.recycle()
+    }
+
+    @Test
+    fun `hdr auto enhance protects bright sky from clipping while lifting dark shadows`() {
+        // Top half: pale hazy bright sky (RGB 215, 224, 236). Bottom half: dark shaded roof (RGB 38, 36, 34).
+        val w = 128
+        val h = 128
+        val src = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val c = if (y < h / 2) {
+                    Color.rgb(215, 224, 236)
+                } else {
+                    Color.rgb(38, 36, 34)
+                }
+                src.setPixel(x, y, c)
+            }
+        }
+
+        val out = ImageEnhancer.process(
+            source = src,
+            autoEnhance = true,
+            enhanceLevel = AutoEnhanceLevel.ULTRA,
+            isPortrait = false,
+            applyBlurLens = false
+        )
+
+        val skyPixel = out.getPixel(w / 2, 12)
+        val shadowPixel = out.getPixel(w / 2, h - 12)
+        val skyLuma = 0.299 * Color.red(skyPixel) + 0.587 * Color.green(skyPixel) + 0.114 * Color.blue(skyPixel)
+        val origSkyLuma = 0.299 * 215 + 0.587 * 224 + 0.114 * 236
+        val shadowLuma = 0.299 * Color.red(shadowPixel) + 0.587 * Color.green(shadowPixel) + 0.114 * Color.blue(shadowPixel)
+        val origShadowLuma = 0.299 * 38 + 0.587 * 36 + 0.114 * 34
+
+        assertTrue("Expected bright sky NOT to clip toward white (orig=$origSkyLuma, out=$skyLuma)", skyLuma < origSkyLuma - 5.0)
+        assertTrue("Expected sky blue channel stronger than red after recovery", Color.blue(skyPixel) > Color.red(skyPixel) + 20)
+        assertTrue("Expected dark shadow to lift cleanly (orig=$origShadowLuma, out=$shadowLuma)", shadowLuma > origShadowLuma + 8.0)
+
+        out.recycle()
         src.recycle()
     }
 

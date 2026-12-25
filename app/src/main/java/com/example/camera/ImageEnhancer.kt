@@ -49,11 +49,19 @@ object ImageEnhancer {
      * Caller can mask out the sharp center subject so the camera preview runs at full frame rate.
      */
     fun createLiveBlurPreview(source: Bitmap, blurStrength: Float): Bitmap {
+        if (source.isRecycled || source.width <= 0 || source.height <= 0) return source
+        val safeSrc = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+            source.config == Bitmap.Config.HARDWARE
+        ) {
+            source.copy(Bitmap.Config.ARGB_8888, false) ?: return source
+        } else {
+            source
+        }
         val clamped = blurStrength.coerceIn(0.15f, 1f)
         val radius = (3 + (clamped * 7f).roundToInt()).coerceIn(3, 10)
-        val blurred = fastGaussianApproxBlur(source, radius = radius, passes = 2)
-        if (blurred !== source) {
-            source.recycle()
+        val blurred = fastGaussianApproxBlur(safeSrc, radius = radius, passes = 2)
+        if (safeSrc !== source && safeSrc !== blurred && !safeSrc.isRecycled) {
+            safeSrc.recycle()
         }
         return blurred
     }
@@ -104,11 +112,11 @@ object ImageEnhancer {
         val doEnhance = effectiveEnhance != AutoEnhanceLevel.OFF
 
         // 1. Chroma noise reduction FIRST so color blotches don't get amplified by contrast or sharpening
-        if ((doEnhance || isPortrait) && total <= 16_000_000) {
+        if ((doEnhance || isPortrait) && total <= 25_000_000) {
             val chromaStrength = when {
-                isUltra -> 0.82f
+                isUltra -> 0.80f
                 doEnhance && isPortrait -> 0.68f
-                doEnhance -> 0.55f
+                doEnhance -> 0.52f
                 else -> (retouchStrength * 0.6f).coerceIn(0f, 0.5f)
             }
             if (chromaStrength > 0.05f) {
@@ -116,32 +124,42 @@ object ImageEnhancer {
             }
         }
 
-        // 2. Adaptive Dynamic Range Auto-Levels + Highlight Recovery + Shadow Lift + AWB + Smart Vibrance
+        // 2. HDR+ Adaptive Dynamic Range (masked shadow-only lift + highlight recovery + sky-blue preservation)
         if (doEnhance) {
             applyAutoEnhanceInPlace(pixels, w, h, ultra = isUltra)
         }
 
         // 3. Edge-preserving bilateral-lite luma denoise (clean flat areas & skin, razor sharp edges)
         val cleanStrength = when {
-            isUltra && isPortrait -> max(0.45f, retouchStrength)
-            isUltra -> 0.36f
-            isPortrait && doEnhance -> max(0.32f, retouchStrength)
+            isUltra && isPortrait -> max(0.42f, retouchStrength)
+            isUltra -> 0.30f
+            isPortrait && doEnhance -> max(0.30f, retouchStrength)
             isPortrait -> retouchStrength
-            doEnhance -> 0.24f
+            doEnhance -> 0.20f
             else -> 0f
         }
-        if (cleanStrength > 0.05f && total <= 16_000_000) {
+        if (cleanStrength > 0.05f && total <= 25_000_000) {
             applyEdgePreservingDenoiseInPlace(pixels, w, h, cleanStrength)
         }
 
-        // 4. Anti-halo micro-detail unsharp mask (keeps eyes, hair & textures crisp without artifacts)
+        // 4. Multi-scale Clarity (local micro-contrast) for true 3D concrete/foliage/sand depth like LMC iPhone Effect
+        if ((doEnhance || isPortrait) && total <= 25_000_000) {
+            val clarityAmt = when {
+                isUltra -> 0.42f
+                doEnhance -> 0.28f
+                else -> 0.16f
+            }
+            applyMicroContrastClarityInPlace(pixels, w, h, clarityAmt)
+        }
+
+        // 5. Anti-halo fine micro-detail unsharp mask (crisp leaves, wires, eyes, hair without halos)
         val sharpAmount = when {
-            isUltra -> 0.52f
-            doEnhance -> 0.38f
-            isPortrait || applyBlurLens -> 0.24f
+            isUltra -> 0.64f
+            doEnhance -> 0.46f
+            isPortrait || applyBlurLens -> 0.28f
             else -> 0f
         }
-        if (sharpAmount > 0.05f && total <= 16_000_000) {
+        if (sharpAmount > 0.05f && total <= 25_000_000) {
             applyUnsharpMaskAntiHaloInPlace(pixels, w, h, sharpAmount)
         }
 
@@ -228,20 +246,25 @@ object ImageEnhancer {
     }
 
     /**
-     * Multi-stage adaptive Auto Enhance:
-     * - Gentle Gray-World AWB (eliminates harsh yellow/blue indoor casts safely)
-     * - 1%..99% percentile luminance stretch (crisp dynamic range without clipping)
-     * - Adaptive shadow lift + soft highlight roll-off + filmic S-curve LUT
-     * - Skin-safe smart vibrance
+     * HDR+ Adaptive Auto Enhance:
+     * - Measures top-region brightness & clipped highlight ratio to detect bright outdoor/sky scenes
+     * - Lifts ONLY dark shadows using a smooth (1-n)^2.3 mask (never blows out bright sky or walls!)
+     * - Compresses bright highlights smoothly (filmic shoulder roll-off) to keep rich blue sky & concrete detail
+     * - Gently restores cool cerulean depth in pale overcast/bright outdoor skies
+     * - Balanced subtle AWB + skin-safe smart vibrance
      */
     private fun applyAutoEnhanceInPlace(pixels: IntArray, w: Int, h: Int, ultra: Boolean) {
         val total = w * h
-        val step = max(1, total / 32_000)
+        val step = max(1, total / 36_000)
         val lumaHist = IntArray(256)
         var sumR = 0.0
         var sumG = 0.0
         var sumB = 0.0
         var samples = 0
+        var brightCount = 0
+        var topLumaSum = 0.0
+        var topCount = 0
+        val topCutoff = (h * 0.32f).toInt().coerceAtLeast(1) * w
 
         var i = 0
         while (i < total) {
@@ -251,6 +274,11 @@ object ImageEnhancer {
             val b = c and 0xFF
             val y = ((77 * r + 150 * g + 29 * b) shr 8).coerceIn(0, 255)
             lumaHist[y]++
+            if (y >= 232) brightCount++
+            if (i < topCutoff) {
+                topLumaSum += y
+                topCount++
+            }
             sumR += r
             sumG += g
             sumB += b
@@ -260,11 +288,13 @@ object ImageEnhancer {
 
         if (samples < 16) return
 
-        val lowTarget = (samples * if (ultra) 0.018f else 0.012f).toInt()
-        val highTarget = (samples * if (ultra) 0.985f else 0.99f).toInt()
+        val clippedRatio = brightCount.toFloat() / samples.toFloat()
+        val topAvgLuma = if (topCount > 0) (topLumaSum / topCount).toFloat() else 128f
+        val isBrightOutdoor = clippedRatio > 0.035f || topAvgLuma > 182f
+
+        val lowTarget = (samples * if (ultra) 0.012f else 0.008f).toInt()
         var acc = 0
         var low = 0
-        var high = 255
         for (v in 0..255) {
             acc += lumaHist[v]
             if (acc >= lowTarget) {
@@ -272,36 +302,43 @@ object ImageEnhancer {
                 break
             }
         }
-        acc = 0
-        for (v in 0..255) {
-            acc += lumaHist[v]
-            if (acc >= highTarget) {
-                high = v
-                break
-            }
-        }
 
-        val safeLow = low.coerceIn(0, if (ultra) 52 else 42)
-        val safeHigh = high.coerceIn(192, 255)
-        val span = (safeHigh - safeLow).coerceAtLeast(115).toFloat()
+        // Never subtract a high black point that crushes dark shadows under roofs/trees!
+        val safeLow = if (isBrightOutdoor) {
+            (low - 18).coerceIn(0, 6)
+        } else {
+            (low - 10).coerceIn(0, if (ultra) 16 else 12)
+        }
+        val span = (255 - safeLow).coerceAtLeast(235).toFloat()
 
         val avgLuma = ((sumR * 0.299 + sumG * 0.587 + sumB * 0.114) / samples).toFloat()
-        val shadowLift = ((132f - avgLuma) / if (ultra) 235f else 285f).coerceIn(-0.08f, if (ultra) 0.34f else 0.24f)
-        val sMix = if (ultra) 0.34f else 0.24f
+        // Shadow-only lift strength (opens dark undersides of roofs & indoor shadows without touching sky!)
+        val shadowLiftAmt = when {
+            isBrightOutdoor -> if (ultra) 0.58f else 0.42f
+            avgLuma < 120f -> ((140f - avgLuma) / if (ultra) 165f else 210f).coerceIn(0.16f, if (ultra) 0.54f else 0.38f)
+            else -> if (ultra) 0.30f else 0.20f
+        }
+        // Highlight recovery pull-down (stronger when outdoor sky threatens to clip!)
+        val highlightPull = when {
+            clippedRatio > 0.08f -> if (ultra) 0.36f else 0.28f
+            isBrightOutdoor -> if (ultra) 0.28f else 0.21f
+            else -> if (ultra) 0.14f else 0.10f
+        }
+        val sMix = if (ultra) 0.18f else 0.12f
 
         val lut = IntArray(256)
         for (v in 0..255) {
             var n = ((v - safeLow) / span).coerceIn(0f, 1f)
-            // Lift dark shadows smoothly while keeping true blacks anchored
-            if (shadowLift > 0f) {
-                n = n.pow(1f - shadowLift * 0.78f)
+            // 1. Masked shadow-only lift: strong in shadows (n < 0.35), ~ZERO in bright sky (n > 0.65)!
+            val shadowMask = (1f - n).pow(2.2f)
+            n = (n + shadowMask * n.pow(0.55f) * shadowLiftAmt * 0.72f).coerceIn(0f, 1f)
+            // 2. Filmic highlight recovery shoulder: pulls bright sky & sunlit concrete down safely
+            if (n > 0.58f) {
+                val t = (n - 0.58f) / 0.42f
+                val pull = t * t * highlightPull * 0.42f
+                n = (n - pull).coerceIn(0f, 1f)
             }
-            // Soft highlight shoulder roll-off to protect bright skies & faces
-            if (n > 0.80f) {
-                val excess = (n - 0.80f) / 0.20f
-                n = 0.80f + 0.20f * (1f - (1f - excess).pow(1.25f))
-            }
-            // Filmic S-curve contrast pop
+            // 3. Gentle S-curve midtone snap
             val s = n * n * (3f - 2f * n)
             n = (n * (1f - sMix) + s * sMix).coerceIn(0f, 1f)
             lut[v] = (n * 255f).roundToInt().coerceIn(0, 255)
@@ -311,17 +348,36 @@ object ImageEnhancer {
         val avgG = (sumG / samples).coerceAtLeast(1.0)
         val avgB = (sumB / samples).coerceAtLeast(1.0)
         val gray = (avgR + avgG + avgB) / 3.0
-        val wbStrength = if (ultra) 0.42 else 0.32
-        val gainR = (1.0 + ((gray / avgR) - 1.0) * wbStrength).toFloat().coerceIn(0.90f, 1.12f)
-        val gainG = (1.0 + ((gray / avgG) - 1.0) * wbStrength).toFloat().coerceIn(0.93f, 1.08f)
-        val gainB = (1.0 + ((gray / avgB) - 1.0) * wbStrength).toFloat().coerceIn(0.90f, 1.14f)
-        val vibScale = if (ultra) 0.30f else 0.20f
+        // Keep AWB restrained on outdoor daylight scenes so sky stays crisp blue & sunlight stays natural
+        val wbStrength = if (isBrightOutdoor) 0.14 else if (ultra) 0.28 else 0.20
+        val gainR = (1.0 + ((gray / avgR) - 1.0) * wbStrength).toFloat().coerceIn(0.93f, 1.07f)
+        val gainG = (1.0 + ((gray / avgG) - 1.0) * wbStrength).toFloat().coerceIn(0.95f, 1.05f)
+        val gainB = (1.0 + ((gray / avgB) - 1.0) * wbStrength).toFloat().coerceIn(0.93f, 1.10f)
+        val vibScale = if (ultra) 0.34f else 0.22f
+        val skyRecover = if (isBrightOutdoor) (if (ultra) 0.28f else 0.18f) else 0f
 
         for (idx in 0 until total) {
             val c = pixels[idx]
-            val r = lut[(((c shr 16) and 0xFF) * gainR).roundToInt().coerceIn(0, 255)].toFloat()
-            val g = lut[(((c shr 8) and 0xFF) * gainG).roundToInt().coerceIn(0, 255)].toFloat()
-            val b = lut[((c and 0xFF) * gainB).roundToInt().coerceIn(0, 255)].toFloat()
+            var r = lut[(((c shr 16) and 0xFF) * gainR).roundToInt().coerceIn(0, 255)].toFloat()
+            var g = lut[(((c shr 8) and 0xFF) * gainG).roundToInt().coerceIn(0, 255)].toFloat()
+            var b = lut[((c and 0xFF) * gainB).roundToInt().coerceIn(0, 255)].toFloat()
+
+            // Natural blue sky recovery: deepen washed-out bright sky pixels gently toward crisp cerulean
+            if (skyRecover > 0f && idx < (total * 0.65f).toInt()) {
+                val lum = 0.299f * r + 0.587f * g + 0.114f * b
+                val maxC = max(r, max(g, b))
+                val minC = min(r, min(g, b))
+                val sat = if (maxC > 1f) (maxC - minC) / maxC else 0f
+                if (lum > 148f && b >= r - 6f && b >= g - 12f && sat < 0.55f) {
+                    val skyWeight = (((lum - 148f) / 100f).coerceIn(0f, 1f)) *
+                        ((0.55f - sat) / 0.55f) *
+                        (1f - (idx.toFloat() / (total * 0.65f))).coerceIn(0f, 1f) *
+                        skyRecover
+                    r *= (1f - skyWeight * 0.55f)
+                    g *= (1f - skyWeight * 0.22f)
+                    b = (b + skyWeight * 16f).coerceIn(0f, 255f)
+                }
+            }
 
             // Smart vibrance boosts muted tones more than skin/already vivid hues
             val maxC = max(r, max(g, b))
@@ -334,6 +390,91 @@ object ImageEnhancer {
             val gf = (g + (g - avg) * vibAmt).roundToInt().coerceIn(0, 255)
             val bf = (b + (b - avg) * vibAmt).roundToInt().coerceIn(0, 255)
             pixels[idx] = (0xFF shl 24) or (rf shl 16) or (gf shl 8) or bf
+        }
+    }
+
+    /**
+     * Fast 1/4-resolution separable local-contrast (Clarity) enhancer.
+     * Adds crisp 3D depth to concrete blocks, tree leaves, sand pebbles, and textures without OOM or halos.
+     */
+    private fun applyMicroContrastClarityInPlace(pixels: IntArray, w: Int, h: Int, amount: Float) {
+        if (w < 16 || h < 16 || amount <= 0.02f) return
+        val sw = max(4, w / 4)
+        val sh = max(4, h / 4)
+        val small = FloatArray(sw * sh)
+        val tmp = FloatArray(sw * sh)
+
+        for (sy in 0 until sh) {
+            val y = ((sy * h) / sh).coerceIn(0, h - 1)
+            val srcRow = y * w
+            val dstRow = sy * sw
+            for (sx in 0 until sw) {
+                val x = ((sx * w) / sw).coerceIn(0, w - 1)
+                val c = pixels[srcRow + x]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                small[dstRow + sx] = 0.299f * r + 0.587f * g + 0.114f * b
+            }
+        }
+
+        // Separable box blur radius 3 on 1/4-res (~radius 12px at full 12.5MP resolution!)
+        val r = 3
+        val div = (r * 2 + 1).toFloat()
+        for (sy in 0 until sh) {
+            val row = sy * sw
+            var sum = 0f
+            for (dx in -r..r) sum += small[row + dx.coerceIn(0, sw - 1)]
+            for (sx in 0 until sw) {
+                tmp[row + sx] = sum / div
+                sum += small[row + (sx + r + 1).coerceIn(0, sw - 1)] - small[row + (sx - r).coerceIn(0, sw - 1)]
+            }
+        }
+        for (sx in 0 until sw) {
+            var sum = 0f
+            for (dy in -r..r) sum += tmp[dy.coerceIn(0, sh - 1) * sw + sx]
+            for (sy in 0 until sh) {
+                small[sy * sw + sx] = sum / div
+                sum += tmp[(sy + r + 1).coerceIn(0, sh - 1) * sw + sx] - tmp[(sy - r).coerceIn(0, sh - 1) * sw + sx]
+            }
+        }
+
+        val maxPush = 24f
+        for (y in 0 until h) {
+            val fy = (y.toFloat() / h) * (sh - 1)
+            val sy0 = fy.toInt().coerceIn(0, sh - 1)
+            val sy1 = min(sy0 + 1, sh - 1)
+            val wy = fy - sy0
+            val r0 = sy0 * sw
+            val r1 = sy1 * sw
+            val pRow = y * w
+            for (x in 0 until w) {
+                val fx = (x.toFloat() / w) * (sw - 1)
+                val sx0 = fx.toInt().coerceIn(0, sw - 1)
+                val sx1 = min(sx0 + 1, sw - 1)
+                val wx = fx - sx0
+
+                val top = small[r0 + sx0] * (1f - wx) + small[r0 + sx1] * wx
+                val bot = small[r1 + sx0] * (1f - wx) + small[r1 + sx1] * wx
+                val localMean = top * (1f - wy) + bot * wy
+
+                val c = pixels[pRow + x]
+                val cr = (c shr 16) and 0xFF
+                val cg = (c shr 8) and 0xFF
+                val cb = c and 0xFF
+                val luma = 0.299f * cr + 0.587f * cg + 0.114f * cb
+
+                // Midtone weighting avoids ringing on deep shadows or clipped skies
+                val midMask = (4f * (luma / 255f) * (1f - luma / 255f)).coerceIn(0f, 1f)
+                val delta = ((luma - localMean) * amount * (0.45f + 0.55f * midMask))
+                    .coerceIn(-maxPush, maxPush)
+                if (abs(delta) > 0.5f) {
+                    val nr = (cr + delta).roundToInt().coerceIn(0, 255)
+                    val ng = (cg + delta).roundToInt().coerceIn(0, 255)
+                    val nb = (cb + delta).roundToInt().coerceIn(0, 255)
+                    pixels[pRow + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                }
+            }
         }
     }
 
@@ -667,6 +808,7 @@ object ImageEnhancer {
      * Fast multi-pass separable box blur (3 passes approximate a smooth Gaussian curve for silky bokeh).
      */
     private fun fastGaussianApproxBlur(src: Bitmap, radius: Int, passes: Int = 3): Bitmap {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0) return src
         val w = src.width
         val h = src.height
         val pix = IntArray(w * h)

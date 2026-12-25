@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.content.res.Configuration
+import android.view.ViewGroup
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
@@ -60,6 +61,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -225,11 +227,26 @@ fun CameraScreen(
         }
     }
 
+    // Single movable PreviewView host prevents IllegalStateException ("child already has a parent")
+    // when switching smoothly between Portrait Mode and Photo/Video/Pro modes.
+    val previewContent = remember(previewView) {
+        movableContentOf {
+            AndroidView(
+                factory = {
+                    (previewView.parent as? ViewGroup)?.removeView(previewView)
+                    previewView
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+
     // Authentic iPhone Portrait Mode Screen (matches reference screenshot pixel-for-pixel)
     if (!isLandscape && state.mode == CameraMode.PORTRAIT) {
         IphonePortraitLayout(
             state = state,
             previewView = previewView,
+            previewContent = previewContent,
             zoomRatio = zoomRatio,
             animFlashAlpha = animFlashAlpha,
             styleOverlayTint = styleOverlayTint,
@@ -255,14 +272,12 @@ fun CameraScreen(
                 )
             }
         )
-        return
-    }
-
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(OledBlack)
-    ) {
+    } else {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(OledBlack)
+        ) {
         // FULL-BLEED CAMERA VIEWFINDER with Pinch-to-Zoom + Tap-to-Focus + Long-Press Lock
         Box(
             modifier = Modifier
@@ -285,10 +300,7 @@ fun CameraScreen(
                     )
                 }
         ) {
-            AndroidView(
-                factory = { previewView },
-                modifier = Modifier.fillMaxSize()
-            )
+            previewContent()
 
             // Real-time optical background bokeh preview (Portrait mode OR Blur Lens active in Photo/Pro)
             val isBlurPreviewActive = (state.mode == CameraMode.PORTRAIT || state.lensBlurEnabled) &&
@@ -756,6 +768,7 @@ fun CameraScreen(
                     }
                 }
             }
+        }
         }
     }
 }
