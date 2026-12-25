@@ -483,7 +483,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 preset.showGrid?.let { g -> updateSettings { it.copy(showGrid = g) } }
                 syncProControlsToCamera()
                 performHaptic()
-                showBanner("XML Applied · ${preset.name} (${preset.mappedKeysCount}/${preset.totalKeysCount} keys)")
+                if (preset.hasVisualChange) {
+                    val topSummary = preset.mappedSummary.take(2).joinToString(" · ")
+                    showBanner("XML Applied · ${preset.name} ($topSummary)")
+                } else {
+                    showBanner("XML Loaded (${preset.mappedKeysCount}/${preset.totalKeysCount}) · Mostly hardware-only keys")
+                }
             }.onFailure { err ->
                 showBanner("XML Import Error: ${err.localizedMessage ?: "Invalid XML"}")
             }
@@ -651,6 +656,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             autoEnh -> append("✨ ${enhanceLevel.displayName} Saved")
                             activeXml != null -> append("Captured · ${activeXml.name}")
                             state.selectedStyle != PhotoStyle.STANDARD -> append("Captured · ${state.selectedStyle.displayName}")
+                        }
+                        if (activeXml != null && (isPortrait || applyBlur || autoEnh)) {
+                            append(" · ${activeXml.name}")
                         }
                     }
                     if (msg.isNotBlank()) showBanner(msg)

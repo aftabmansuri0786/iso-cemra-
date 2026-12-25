@@ -100,6 +100,8 @@ import com.example.ui.components.GridLinesOverlay
 import com.example.ui.components.HistogramGlassOverlay
 import com.example.ui.components.HorizonLevelOverlay
 import com.example.camera.ImageEnhancer
+import com.example.ui.components.IphonePortraitLayout
+import com.example.ui.components.IphoneShutterCircle
 import com.example.ui.components.LandscapeVideoHud
 import com.example.ui.components.LiquidGlassProDrawer
 import com.example.ui.components.LiveBokehPreviewOverlay
@@ -221,6 +223,39 @@ fun CameraScreen(
             PhotoStyle.RICH -> Color(0x14000000)
             PhotoStyle.VIBRANT -> Color(0x10FFD60A)
         }
+    }
+
+    // Authentic iPhone Portrait Mode Screen (matches reference screenshot pixel-for-pixel)
+    if (!isLandscape && state.mode == CameraMode.PORTRAIT) {
+        IphonePortraitLayout(
+            state = state,
+            previewView = previewView,
+            zoomRatio = zoomRatio,
+            animFlashAlpha = animFlashAlpha,
+            styleOverlayTint = styleOverlayTint,
+            onCycleFlash = viewModel::cycleFlash,
+            onToggleAutoEnhance = viewModel::toggleAutoEnhance,
+            onToggleGrid = { viewModel.updateSettings { it.copy(showGrid = !it.showGrid) } },
+            onImportXml = onImportXml,
+            onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
+            onSelectLighting = viewModel::selectPortraitLighting,
+            onSelectAperture = viewModel::setPortraitAperture,
+            onSelectRetouch = viewModel::setPortraitRetouchStrength,
+            onSetZoom = viewModel::setZoomPreset,
+            onTapToFocus = { x, y, lock -> viewModel.onTapToFocus(previewView, x, y, lock) },
+            onSelectMode = viewModel::selectMode,
+            onOpenGallery = { viewModel.navigateTo(AppScreen.GALLERY) },
+            onShutter = viewModel::onShutterPressed,
+            onSwitchCamera = viewModel::toggleLensFacing,
+            modeCarouselContent = {
+                ModeCarouselCapsule(
+                    selectedMode = state.mode,
+                    onSelectMode = viewModel::selectMode,
+                    plainIphoneStyle = true
+                )
+            }
+        )
+        return
     }
 
     BoxWithConstraints(
@@ -620,10 +655,10 @@ fun CameraScreen(
                             val latest = state.mediaItems.firstOrNull()
                             Box(
                                 modifier = Modifier
-                                    .size(52.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(Color(0x88242426))
-                                    .border(1.2.dp, Color(0x66FFFFFF), RoundedCornerShape(14.dp))
+                                    .size(50.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xFF1C1C1E))
+                                    .border(0.7.dp, Color(0x55FFFFFF), RoundedCornerShape(8.dp))
                                     .testTag("gallery_thumbnail_button")
                                     .clickable { viewModel.navigateTo(AppScreen.GALLERY) },
                                 contentAlignment = Alignment.Center
@@ -646,8 +681,8 @@ fun CameraScreen(
                             }
                         }
 
-                        // Center: Iconic Large Circular Liquid Glass Shutter Button
-                        ShutterButton(
+                        // Center: Iconic iPhone Shutter Button (white outer ring + black gap + white disk)
+                        IphoneShutterCircle(
                             isVideo = state.mode.isVideo,
                             isRecording = isRecording,
                             onClick = viewModel::onShutterPressed
@@ -807,58 +842,16 @@ private fun ZoomControlPillRow(
 }
 
 @Composable
-private fun ShutterButton(
-    isVideo: Boolean,
-    isRecording: Boolean,
-    onClick: () -> Unit
-) {
-    val innerSize by animateDpAsState(
-        targetValue = when {
-            isRecording -> 28.dp
-            else -> 60.dp
-        },
-        animationSpec = spring(dampingRatio = 0.65f, stiffness = 420f),
-        label = "shutter_inner_size"
-    )
-    val innerCorner by animateDpAsState(
-        targetValue = if (isRecording) 8.dp else 30.dp,
-        animationSpec = spring(dampingRatio = 0.7f, stiffness = 420f),
-        label = "shutter_corner"
-    )
-
-    Box(
-        modifier = Modifier
-            .size(76.dp)
-            .clip(CircleShape)
-            .border(
-                width = 3.2.dp,
-                color = PureWhite.copy(alpha = 0.92f),
-                shape = CircleShape
-            )
-            .testTag("shutter_button")
-            .clickable(onClick = onClick)
-            .padding(5.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Box(
-            modifier = Modifier
-                .size(innerSize)
-                .clip(RoundedCornerShape(innerCorner))
-                .background(if (isVideo) RecordCrimson else PureWhite)
-        )
-    }
-}
-
-@Composable
 private fun ModeCarouselCapsule(
     selectedMode: CameraMode,
-    onSelectMode: (CameraMode) -> Unit
+    onSelectMode: (CameraMode) -> Unit,
+    plainIphoneStyle: Boolean = false
 ) {
     val modes = CameraMode.entries
     val selectedIdx = modes.indexOf(selectedMode).coerceAtLeast(0)
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = selectedIdx)
     val flingBehavior = rememberSnapFlingBehavior(lazyListState = listState)
-    val itemWidth = 98.dp
+    val itemWidth = 92.dp
 
     LaunchedEffect(selectedIdx) {
         if (!listState.isScrollInProgress && listState.firstVisibleItemIndex != selectedIdx) {
@@ -887,13 +880,20 @@ private fun ModeCarouselCapsule(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp)
-            .liquidGlassSurface(
-                shape = RoundedCornerShape(50),
-                fillColor = Color(0x7A161618),
-                rimWidth = 0.8.dp
-            )
-            .padding(vertical = 4.dp),
+            .then(
+                if (plainIphoneStyle) {
+                    Modifier.padding(vertical = 2.dp)
+                } else {
+                    Modifier
+                        .padding(horizontal = 12.dp)
+                        .liquidGlassSurface(
+                            shape = RoundedCornerShape(50),
+                            fillColor = Color(0x7A161618),
+                            rimWidth = 0.8.dp
+                        )
+                        .padding(vertical = 4.dp)
+                }
+            ),
         contentAlignment = Alignment.Center
     ) {
         val sidePad = ((maxWidth - itemWidth) / 2).coerceAtLeast(0.dp)
@@ -904,26 +904,29 @@ private fun ModeCarouselCapsule(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
         ) {
-            itemsIndexed(modes) { idx, mode ->
+            itemsIndexed(modes) { _, mode ->
                 val selected = mode == selectedMode
                 Box(
                     modifier = Modifier
                         .width(itemWidth)
-                        .defaultMinSize(minHeight = 40.dp)
+                        .defaultMinSize(minHeight = 36.dp)
                         .clip(RoundedCornerShape(50))
-                        .background(if (selected) Color(0x663A3A3D) else Color.Transparent)
+                        .background(
+                            if (!plainIphoneStyle && selected) Color(0x663A3A3D) else Color.Transparent
+                        )
                         .testTag("mode_${mode.name.lowercase()}")
                         .clickable { onSelectMode(mode) }
-                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = stringResource(id = mode.labelRes),
                         style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = 12.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            letterSpacing = 0.9.sp
+                            letterSpacing = 0.8.sp
                         ),
-                        color = if (selected) LiquidGold else PureWhite.copy(alpha = 0.78f),
+                        color = if (selected) LiquidGold else PureWhite.copy(alpha = 0.82f),
                         maxLines = 1
                     )
                 }

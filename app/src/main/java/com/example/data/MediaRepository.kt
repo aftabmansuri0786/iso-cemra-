@@ -8,7 +8,6 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
@@ -316,7 +315,8 @@ class MediaRepository(private val context: Context) {
                     renderAdjustedBitmap(
                         source = enhanced,
                         adjustments = adj,
-                        addWatermark = watermark
+                        addWatermark = watermark,
+                        lmcPreset = lmcPreset
                     )
                 } else {
                     enhanced
@@ -376,7 +376,8 @@ class MediaRepository(private val context: Context) {
     fun renderAdjustedBitmap(
         source: Bitmap,
         adjustments: EditAdjustments,
-        addWatermark: Boolean = false
+        addWatermark: Boolean = false,
+        lmcPreset: LmcXmlPreset? = null
     ): Bitmap {
         // 1. Apply crop ratio
         val cropRect = computeCropRect(source.width, source.height, adjustments.cropRatio)
@@ -406,43 +407,51 @@ class MediaRepository(private val context: Context) {
             Bitmap.createBitmap(cropped, 0, 0, cropped.width, cropped.height, transformMatrix, true)
         }
 
-        // 3. Apply color matrix (style + brightness + contrast + saturation + temperature + tint + highlights/shadows)
-        val output = Bitmap.createBitmap(transformed.width, transformed.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-
+        // 3. Apply color matrix (style + exact LMC XML or manual brightness/contrast/saturation/warmth/tint/highlights/shadows)
+        val output = if (transformed !== source && transformed.isMutable && transformed.config == Bitmap.Config.ARGB_8888) {
+            transformed
+        } else {
+            transformed.copy(Bitmap.Config.ARGB_8888, true)
+        }
         val combined = ColorMatrix(adjustments.style.toColorMatrixArray())
 
-        // Saturation
-        if (adjustments.saturation != 0f) {
-            val sat = ColorMatrix().apply { setSaturation((1f + adjustments.saturation).coerceIn(0f, 2.2f)) }
-            combined.postConcat(sat)
-        }
+        if (lmcPreset != null) {
+            // Apply the exact parsed LMC RGB/gamma/dehaze/contrast/saturation/warmth/tint matrix!
+            combined.postConcat(ColorMatrix(lmcPreset.toColorMatrixArray()))
+        } else {
+            // Saturation
+            if (adjustments.saturation != 0f) {
+                val sat = ColorMatrix().apply { setSaturation((1f + adjustments.saturation).coerceIn(0f, 2.2f)) }
+                combined.postConcat(sat)
+            }
 
-        // Contrast + Highlights + Shadows approximation
-        val contrastScale = (1f + adjustments.contrast * 0.65f + adjustments.highlights * 0.15f - adjustments.shadows * 0.12f).coerceIn(0.3f, 2.2f)
-        val brightnessOffset = (adjustments.brightness * 90f + adjustments.shadows * 32f + adjustments.highlights * 18f)
-        val contrastTranslate = (-0.5f * contrastScale + 0.5f) * 255f + brightnessOffset
-        val tempShift = adjustments.temperature * 34f
-        val tintShift = adjustments.tint * 28f
+            // Contrast + Highlights + Shadows approximation
+            val contrastScale = (1f + adjustments.contrast * 0.65f + adjustments.highlights * 0.15f - adjustments.shadows * 0.12f).coerceIn(0.3f, 2.2f)
+            val brightnessOffset = (adjustments.brightness * 90f + adjustments.shadows * 32f + adjustments.highlights * 18f)
+            val contrastTranslate = (-0.5f * contrastScale + 0.5f) * 255f + brightnessOffset
+            val tempShift = adjustments.temperature * 34f
+            val tintShift = adjustments.tint * 28f
 
-        combined.postConcat(
-            ColorMatrix(
-                floatArrayOf(
-                    contrastScale, 0f, 0f, 0f, contrastTranslate + tempShift,
-                    0f, contrastScale, 0f, 0f, contrastTranslate - tintShift * 0.5f,
-                    0f, 0f, contrastScale, 0f, contrastTranslate - tempShift + tintShift * 0.6f,
-                    0f, 0f, 0f, 1f, 0f
+            combined.postConcat(
+                ColorMatrix(
+                    floatArrayOf(
+                        contrastScale, 0f, 0f, 0f, contrastTranslate + tempShift,
+                        0f, contrastScale, 0f, 0f, contrastTranslate - tintShift * 0.5f,
+                        0f, 0f, contrastScale, 0f, contrastTranslate - tempShift + tintShift * 0.6f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
                 )
             )
-        )
+        }
 
-        paint.colorFilter = ColorMatrixColorFilter(combined)
-        canvas.drawBitmap(transformed, 0f, 0f, paint)
+        // Apply exact 4x5 ColorMatrix directly on pixel strips (deterministic across all GPUs, software bitmaps & Robolectric)
+        applyColorMatrixInPlace(output, combined.array)
+        val canvas = Canvas(output)
 
-        // 4. Optional subtle sharpness boost (fast unsharp-lite pass for reasonable bitmap sizes)
-        if (adjustments.sharpness > 0.05f && output.width * output.height <= 4_500_000) {
-            applyFastSharpen(output, adjustments.sharpness * 0.45f)
+        // 4. Optional crisp sharpness boost (supports full 12MP–16MP captures!)
+        val effectiveSharp = maxOf(adjustments.sharpness, lmcPreset?.sharpness ?: 0f)
+        if (effectiveSharp > 0.04f && output.width * output.height <= 16_000_000) {
+            applyFastSharpen(output, effectiveSharp * 0.52f)
         }
 
         // 5. Real creamy optical background bokeh blur for Depth Blur slider
@@ -530,6 +539,48 @@ class MediaRepository(private val context: Context) {
             dst[y * w + (w - 1)] = src[y * w + (w - 1)]
         }
         bitmap.setPixels(dst, 0, w, 0, 0, w, h)
+    }
+
+    /**
+     * Applies a 4x5 Android ColorMatrix row-major transform directly on ARGB_8888 pixel strips.
+     * Uses small strips to keep peak memory tiny on 12MP–16MP photos and works identically on every GPU/CPU.
+     */
+    private fun applyColorMatrixInPlace(bitmap: Bitmap, m: FloatArray) {
+        if (m.size < 20) return
+        val isIdentity =
+            abs(m[0] - 1f) < 0.001f && abs(m[1]) < 0.001f && abs(m[2]) < 0.001f && abs(m[4]) < 0.25f &&
+                abs(m[5]) < 0.001f && abs(m[6] - 1f) < 0.001f && abs(m[7]) < 0.001f && abs(m[9]) < 0.25f &&
+                abs(m[10]) < 0.001f && abs(m[11]) < 0.001f && abs(m[12] - 1f) < 0.001f && abs(m[14]) < 0.25f
+        if (isIdentity) return
+
+        val m0 = m[0]; val m1 = m[1]; val m2 = m[2]; val m3 = m[3]; val m4 = m[4]
+        val m5 = m[5]; val m6 = m[6]; val m7 = m[7]; val m8 = m[8]; val m9 = m[9]
+        val m10 = m[10]; val m11 = m[11]; val m12 = m[12]; val m13 = m[13]; val m14 = m[14]
+
+        val w = bitmap.width
+        val h = bitmap.height
+        val stripRows = min(64, h)
+        val buffer = IntArray(w * stripRows)
+
+        var y = 0
+        while (y < h) {
+            val rows = min(stripRows, h - y)
+            bitmap.getPixels(buffer, 0, w, 0, y, w, rows)
+            val count = w * rows
+            for (i in 0 until count) {
+                val p = buffer[i]
+                val a = (p ushr 24) and 0xFF
+                val r = (p ushr 16) and 0xFF
+                val g = (p ushr 8) and 0xFF
+                val b = p and 0xFF
+                val nr = (m0 * r + m1 * g + m2 * b + m3 * a + m4).roundToInt().coerceIn(0, 255)
+                val ng = (m5 * r + m6 * g + m7 * b + m8 * a + m9).roundToInt().coerceIn(0, 255)
+                val nb = (m10 * r + m11 * g + m12 * b + m13 * a + m14).roundToInt().coerceIn(0, 255)
+                buffer[i] = (a shl 24) or (nr shl 16) or (ng shl 8) or nb
+            }
+            bitmap.setPixels(buffer, 0, w, 0, y, w, rows)
+            y += rows
+        }
     }
 
     suspend fun saveEditedCopy(
