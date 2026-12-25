@@ -46,6 +46,7 @@ import com.example.R
 import com.example.data.AutoEnhanceLevel
 import com.example.data.CameraSettings
 import com.example.data.HardwareCapabilities
+import com.example.data.PhotoResolutionMode
 import com.example.data.LmcXmlPreset
 import com.example.data.StorageInfo
 import com.example.data.VideoFrameRateOption
@@ -215,7 +216,37 @@ fun SettingsScreen(
 
             // FORMATS & RESOLUTION
             SettingsGroup(title = "FORMATS & VIDEO", fillColor = cardFill) {
-                InfoRow("Photo Resolution", capabilities.maxPhotoSizeLabel, ink, inkSub)
+                SelectorRow(
+                    title = "Photo Resolution",
+                    options = PhotoResolutionMode.entries.map { it.shortLabel },
+                    selected = settings.photoResolutionMode.shortLabel,
+                    onSelect = { lbl ->
+                        PhotoResolutionMode.entries.firstOrNull { it.shortLabel == lbl }?.let { mode ->
+                            onUpdateSettings {
+                                it.copy(
+                                    photoResolutionMode = mode,
+                                    photoResolution = "Max (${mode.shortLabel})"
+                                )
+                            }
+                        }
+                    },
+                    ink = ink
+                )
+                RowDivider()
+                InfoRow(
+                    title = "Hardware Sensor Max",
+                    value = capabilities.maxPhotoSizeLabel,
+                    ink = ink,
+                    inkSub = inkSub
+                )
+                if (settings.photoResolutionMode.maxMegapixels > capabilities.maxPhotoMegapixels + 4) {
+                    Text(
+                        text = "Your lens reports max ${capabilities.maxPhotoMegapixels} MP hardware output — auto-capped safely to real sensor pixels (no fake upscaling).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = inkSub,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                }
                 RowDivider()
                 SelectorRow(
                     title = "Video Resolution",

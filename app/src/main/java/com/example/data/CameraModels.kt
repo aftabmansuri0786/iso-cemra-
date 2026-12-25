@@ -202,6 +202,8 @@ data class HardwareCapabilities(
     val supportsBokehExtension: Boolean = false,
     val supportsAutoMacro: Boolean = false,
     val maxPhotoSizeLabel: String = "12 MP",
+    val maxPhotoMegapixels: Int = 12,
+    val supportsHighResSensor: Boolean = false,
     val supportedVideoResolutions: List<VideoResolutionOption> = listOf(VideoResolutionOption.FHD_1080),
     val supportedFrameRates: List<VideoFrameRateOption> = listOf(VideoFrameRateOption.FPS_30)
 )
@@ -264,8 +266,19 @@ enum class AutoEnhanceLevel(
 
 val PortraitApertureSteps: List<Float> = listOf(1.4f, 1.8f, 2.0f, 2.8f, 4.0f, 5.6f, 8.0f, 11.0f, 16.0f)
 
+enum class PhotoResolutionMode(
+    val shortLabel: String,
+    val maxMegapixels: Int
+) {
+    AUTO("Auto", 16),
+    MP_50("50 MP", 52),
+    MP_108("108 MP", 112),
+    MP_200("200 MP", 210)
+}
+
 data class CameraSettings(
-    val photoResolution: String = "Max (12MP+)",
+    val photoResolution: String = "Max (200MP)",
+    val photoResolutionMode: PhotoResolutionMode = PhotoResolutionMode.MP_200,
     val videoResolution: VideoResolutionOption = VideoResolutionOption.FHD_1080,
     val videoFrameRate: VideoFrameRateOption = VideoFrameRateOption.FPS_30,
     val videoCodec: VideoCodecOption = VideoCodecOption.HEVC,

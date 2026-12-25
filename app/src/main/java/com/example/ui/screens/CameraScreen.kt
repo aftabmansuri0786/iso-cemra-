@@ -179,6 +179,7 @@ fun CameraScreen(
         state.settings.videoResolution,
         state.settings.videoFrameRate,
         state.settings.showHistogram,
+        state.settings.photoResolutionMode,
         state.isHdrEnabled
     ) {
         if (state.isCameraReady) {

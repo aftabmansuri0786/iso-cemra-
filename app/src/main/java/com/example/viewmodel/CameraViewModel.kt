@@ -177,6 +177,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             videoFrameRate = state.settings.videoFrameRate,
             enableHistogram = state.settings.showHistogram,
             enableHdrExtension = state.isHdrEnabled,
+            photoResolutionMode = state.settings.photoResolutionMode,
             onBound = { caps ->
                 _uiState.update { it.copy(capabilities = caps) }
                 syncProControlsToCamera()

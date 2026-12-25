@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.app.ActivityManager
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -291,7 +292,22 @@ class MediaRepository(private val context: Context) {
             if (!needsProcessing) return@withContext
             runCatching {
                 val exifTags = readExifTags(uri)
-                val original = decodeOrientedBitmap(uri, maxDimension = 6144) ?: return@withContext
+                val rawBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, rawBounds)
+                }
+                val rawPixels = rawBounds.outWidth.toLong() * rawBounds.outHeight.toLong()
+                val needsForcedReencode = isPortrait ||
+                    (applyBlurLens && portraitApertureFStop < 15.5f) ||
+                    style != PhotoStyle.STANDARD ||
+                    watermark ||
+                    lmcPreset != null
+                // Preserve true native 50MP / 108MP / 200MP sensor JPEGs at full resolution instead of downscaling
+                if (rawPixels >= 40_000_000L && !needsForcedReencode) {
+                    return@withContext
+                }
+                val safeMaxDim = computeSafeWorkingMaxDimension()
+                val original = decodeOrientedBitmap(uri, maxDimension = safeMaxDim) ?: return@withContext
                 val enhanced = if (doEnhance || isPortrait || (applyBlurLens && portraitApertureFStop < 15.5f)) {
                     com.example.camera.ImageEnhancer.process(
                         source = original,
@@ -584,6 +600,21 @@ class MediaRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Prevents OutOfMemoryError when decoding 50 MP / 108 MP / 200 MP native sensor JPEGs.
+     * Uncompressed ARGB_8888 200 MP bitmaps require ~800 MB RAM, so working bitmap size scales
+     * dynamically with the phone's available app heap class while preserving native files on disk.
+     */
+    private fun computeSafeWorkingMaxDimension(): Int {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memClassMb = am?.memoryClass ?: 256
+        return when {
+            memClassMb >= 512 -> 8192 // 8GB–16GB+ flagship phones (~50MP working headroom)
+            memClassMb >= 384 -> 6144 // 6GB–8GB mid-range phones (~25MP working headroom)
+            else -> 4096              // 4GB / budget phones (OOM-safe crisp HD)
+        }
+    }
+
     suspend fun saveEditedCopy(
         sourceUri: Uri,
         adjustments: EditAdjustments,
@@ -593,7 +624,8 @@ class MediaRepository(private val context: Context) {
         withContext(Dispatchers.Default) {
             runCatching {
                 val exifTags = readExifTags(sourceUri)
-                val src = decodeOrientedBitmap(sourceUri, maxDimension = 6144) ?: return@withContext null
+                val safeMaxDim = computeSafeWorkingMaxDimension()
+                val src = decodeOrientedBitmap(sourceUri, maxDimension = safeMaxDim) ?: return@withContext null
                 val base = if (applyAutoEnhance) {
                     com.example.camera.ImageEnhancer.process(
                         source = src,

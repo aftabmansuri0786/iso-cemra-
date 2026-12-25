@@ -55,6 +55,7 @@ import com.example.data.AspectRatioOption
 import com.example.data.CameraMode
 import com.example.data.FlashMode
 import com.example.data.HardwareCapabilities
+import com.example.data.PhotoResolutionMode
 import com.example.data.HistogramData
 import com.example.data.MediaRepository
 import com.example.data.VideoFrameRateOption
@@ -185,6 +186,7 @@ class CameraEngine(
         videoFrameRate: VideoFrameRateOption,
         enableHistogram: Boolean,
         enableHdrExtension: Boolean,
+        photoResolutionMode: PhotoResolutionMode = PhotoResolutionMode.MP_200,
         onBound: (HardwareCapabilities) -> Unit,
         onError: (String) -> Unit
     ) {
@@ -216,8 +218,13 @@ class CameraEngine(
                 .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
                 .build()
 
-            // Query true maximum native sensor JPEG size (e.g. 4080x3060 12.5MP instead of 2448x3264 8MP)
-            val maxNativeJpegSize = findMaxNativeJpegSize(lensFacing, targetAspectFloat)
+            // Query true maximum native sensor JPEG size (supports 12.5MP, 50MP, 108MP & 200MP via High-Res / Max-Res maps!)
+            val maxNativeJpegSize = findMaxNativeJpegSize(
+                lensFacing = lensFacing,
+                targetAspect = targetAspectFloat,
+                maxPixelsCap = photoResolutionMode.maxMegapixels.toLong() * 1_000_000L,
+                preferUltraHighRes = photoResolutionMode != PhotoResolutionMode.AUTO
+            )
             val captureResolutionSelector = ResolutionSelector.Builder()
                 .setAspectRatioStrategy(
                     AspectRatioStrategy(aspectInt, AspectRatioStrategy.FALLBACK_RULE_AUTO)
@@ -286,7 +293,9 @@ class CameraEngine(
                     .setJpegQuality(100)
                     .setResolutionSelector(captureResolutionSelector)
                     .setFlashMode(toCameraXFlash(flashMode))
-                // Request highest-quality hardware ISP noise reduction, edge sharpness & aberration correction
+                // Request highest-quality hardware ISP noise reduction, edge sharpness, aberration correction
+                // & full unbinned sensor pixel mode (50MP–200MP) when hardware advertises ultra-high-res support.
+                val hasUltraHighResCap = supportsUltraHighResCapability(lensFacing)
                 runCatching {
                     val cam2Img = androidx.camera.camera2.interop.Camera2Interop.Extender(imgCapBuilder)
                     cam2Img.setCaptureRequestOption(
@@ -301,6 +310,15 @@ class CameraEngine(
                         CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
                         CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
                     )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        photoResolutionMode != PhotoResolutionMode.AUTO &&
+                        hasUltraHighResCap
+                    ) {
+                        cam2Img.setCaptureRequestOption(
+                            CaptureRequest.SENSOR_PIXEL_MODE,
+                            CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION
+                        )
+                    }
                 }
                 imageCapture = imgCapBuilder.build()
                 videoCapture = null
@@ -389,10 +407,50 @@ class CameraEngine(
     }
 
     /**
-     * Queries hardware CameraCharacteristics for the largest native JPEG output matching the selected
-     * aspect ratio (e.g. 4080x3060 12.5MP instead of falling back to 2448x3264 8MP).
+     * Collects ALL real hardware JPEG output sizes from standard, high-resolution, and Android 12+
+     * maximum-resolution stream configuration maps (unlocking genuine 50 MP / 108 MP / 200 MP modes!).
      */
-    private fun findMaxNativeJpegSize(lensFacing: Int, targetAspect: Float): Size? = runCatching {
+    private fun collectAllNativeJpegSizes(chars: CameraCharacteristics): List<Size> {
+        val all = mutableListOf<Size>()
+        chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.let { map ->
+            map.getOutputSizes(android.graphics.ImageFormat.JPEG)?.let { all.addAll(it) }
+            map.getHighResolutionOutputSizes(android.graphics.ImageFormat.JPEG)?.let { all.addAll(it) }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)?.let { maxMap ->
+                maxMap.getOutputSizes(android.graphics.ImageFormat.JPEG)?.let { all.addAll(it) }
+                maxMap.getHighResolutionOutputSizes(android.graphics.ImageFormat.JPEG)?.let { all.addAll(it) }
+            }
+        }
+        return all.distinctBy { it.width to it.height }
+    }
+
+    private fun supportsUltraHighResCapability(lensFacing: Int): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return false
+        val wantFacing = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+        val camId = cm.cameraIdList.firstOrNull { id ->
+            cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == wantFacing
+        } ?: return false
+        val caps = cm.getCameraCharacteristics(camId)
+            .get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: return false
+        caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR)
+    }.getOrDefault(false)
+
+    /**
+     * Queries hardware CameraCharacteristics across standard, high-res, and max-res JPEG maps
+     * up to the user's selected ceiling (50 MP / 108 MP / 200 MP), auto-capping to the real sensor.
+     */
+    private fun findMaxNativeJpegSize(
+        lensFacing: Int,
+        targetAspect: Float,
+        maxPixelsCap: Long = 210_000_000L,
+        preferUltraHighRes: Boolean = true
+    ): Size? = runCatching {
         val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return null
         val wantFacing = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
             CameraCharacteristics.LENS_FACING_FRONT
@@ -402,9 +460,13 @@ class CameraEngine(
         val camId = cm.cameraIdList.firstOrNull { id ->
             cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == wantFacing
         } ?: return null
-        val map = cm.getCameraCharacteristics(camId)
-            .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
-        val jpegSizes = map.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
+        val chars = cm.getCameraCharacteristics(camId)
+        val jpegSizes = if (preferUltraHighRes) {
+            collectAllNativeJpegSizes(chars)
+        } else {
+            chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
+        }
         if (jpegSizes.isEmpty()) return null
         val matchingAspect = jpegSizes.filter { sz ->
             val longSide = max(sz.width, sz.height).toFloat()
@@ -412,8 +474,8 @@ class CameraEngine(
             kotlin.math.abs((longSide / shortSide) - targetAspect) < 0.08f
         }
         val pool = matchingAspect.ifEmpty { jpegSizes }
-        // Cap at 50MP max to guarantee zero OOM while unlocking full 12.5MP / 16MP / 24MP / 48MP detail!
-        pool.filter { it.width.toLong() * it.height.toLong() <= 50_000_000L }
+        // Select largest real sensor output up to requested cap (50MP / 108MP / 200MP)
+        pool.filter { it.width.toLong() * it.height.toLong() <= maxPixelsCap }
             .maxByOrNull { it.width.toLong() * it.height.toLong() }
             ?: pool.maxByOrNull { it.width.toLong() * it.height.toLong() }
     }.getOrNull()
@@ -450,11 +512,15 @@ class CameraEngine(
         val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val videoSizes = map?.getOutputSizes(android.media.MediaRecorder::class.java)?.toList() ?: emptyList()
         val supports4K = videoSizes.any { it.width >= 3840 || it.height >= 3840 }
-        val photoSizes = map?.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList() ?: emptyList()
-        val maxPhoto: Size? = photoSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        val allPhotoSizes = chars?.let { collectAllNativeJpegSizes(it) }.orEmpty()
+        val maxPhoto: Size? = allPhotoSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        val maxMp = maxPhoto?.let {
+            ((it.width.toLong() * it.height.toLong()) / 1_000_000.0).roundToInt().coerceAtLeast(1)
+        } ?: 12
+        val hasHighResSensor = maxMp >= 48 || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            capabilitiesList.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR))
         val mpLabel = maxPhoto?.let {
-            val mp = (it.width.toLong() * it.height.toLong()) / 1_000_000.0
-            "${mp.roundToInt()} MP"
+            "${maxMp} MP (${it.width}×${it.height})"
         } ?: "12 MP"
 
         val ext = extensionsManager
@@ -500,6 +566,8 @@ class CameraEngine(
             supportsBokehExtension = hasBokeh,
             supportsAutoMacro = minFocus >= 8f,
             maxPhotoSizeLabel = mpLabel,
+            maxPhotoMegapixels = maxMp,
+            supportsHighResSensor = hasHighResSensor,
             supportedVideoResolutions = supportedRes,
             supportedFrameRates = supportedFps
         )

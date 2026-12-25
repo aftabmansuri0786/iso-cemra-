@@ -17,6 +17,7 @@ class SettingsStore(private val context: Context) {
 
     private object Keys {
         val PHOTO_RESOLUTION = stringPreferencesKey("photo_resolution")
+        val PHOTO_RESOLUTION_MODE = stringPreferencesKey("photo_resolution_mode")
         val VIDEO_RESOLUTION = stringPreferencesKey("video_resolution")
         val VIDEO_FPS = stringPreferencesKey("video_fps")
         val VIDEO_CODEC = stringPreferencesKey("video_codec")
@@ -58,7 +59,10 @@ class SettingsStore(private val context: Context) {
     }
 
     private fun readSettings(prefs: Preferences): CameraSettings = CameraSettings(
-        photoResolution = prefs[Keys.PHOTO_RESOLUTION] ?: "Max (12MP+)",
+        photoResolution = prefs[Keys.PHOTO_RESOLUTION] ?: "Max (200MP)",
+        photoResolutionMode = prefs[Keys.PHOTO_RESOLUTION_MODE]?.let { name ->
+            PhotoResolutionMode.entries.firstOrNull { it.name == name }
+        } ?: PhotoResolutionMode.MP_200,
         videoResolution = prefs[Keys.VIDEO_RESOLUTION]?.let { name ->
             VideoResolutionOption.entries.firstOrNull { it.name == name }
         } ?: VideoResolutionOption.FHD_1080,
@@ -94,6 +98,7 @@ class SettingsStore(private val context: Context) {
         context.cameraSettingsDataStore.edit { prefs ->
             val next = transform(readSettings(prefs))
             prefs[Keys.PHOTO_RESOLUTION] = next.photoResolution
+            prefs[Keys.PHOTO_RESOLUTION_MODE] = next.photoResolutionMode.name
             prefs[Keys.VIDEO_RESOLUTION] = next.videoResolution.name
             prefs[Keys.VIDEO_FPS] = next.videoFrameRate.name
             prefs[Keys.VIDEO_CODEC] = next.videoCodec.name
